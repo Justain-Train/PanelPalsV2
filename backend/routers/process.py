@@ -178,6 +178,10 @@ def _position(panel_id: int, box) -> tuple:
 async def _fetch_sfx_clips(service: SoundEffectService, cues: list) -> list:
     """Fetch clips (2 at a time, off the event loop). Returns [(cue, mp3 bytes)]; failures are dropped."""
     semaphore = asyncio.Semaphore(SFX_FETCH_CONCURRENCY)
+    try:
+        service.plan(cues)
+    except Exception as e:
+        logger.warning(f"SFX planning failed: {type(e).__name__}")
 
     def render(cue) -> Optional[bytes]:
         clip = service.get_clip(cue)
@@ -197,6 +201,10 @@ async def _fetch_sfx_clips(service: SoundEffectService, cues: list) -> list:
         return (cue, data) if data else None
 
     results = await asyncio.gather(*(fetch(cue) for cue in cues), return_exceptions=True)
+    try:
+        service.log_summary()
+    except Exception:
+        pass
     return [r for r in results if isinstance(r, tuple)]
 
 

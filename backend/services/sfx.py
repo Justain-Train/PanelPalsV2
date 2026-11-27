@@ -387,7 +387,30 @@ class SoundEffectService:
         self.rng = rng or random.Random()
         self.generations_used = 0
         self._budget_lock = threading.Lock()
+        self._word_locks: Dict[str, threading.Lock] = {}
+        self._word_locks_guard = threading.Lock()
+        self._needs_first: set = set()
+        self._exhausted_logged: set = set()
         self.last_variant: Dict[str, int] = {}
+
+    def plan(self, cues: Sequence[SfxCue]) -> None:
+        """Optional: note words with no cached clip so their first generation outranks growing other pools."""
+        try:
+            if not self.api_key:
+                return
+            words = {c.word for c in cues if isinstance(c.word, str) and WORD_PATTERN.match(c.word)}
+            needs = {w for w in words if not any(self._path(w, n).is_file() for n in range(settings.SFX_VARIANTS_PER_WORD))}
+            with self._budget_lock:
+                self._needs_first = needs
+        except Exception as e:
+            logger.warning(f"SFX planning skipped: {type(e).__name__}")
+
+    def log_summary(self) -> None:
+        logger.info(f"SFX generations used: {self.generations_used}/{settings.SFX_MAX_GENERATIONS_PER_REQUEST}")
+
+    def _word_lock(self, word: str) -> threading.Lock:
+        with self._word_locks_guard:
+            return self._word_locks.setdefault(word, threading.Lock())
 
     def get_clip(self, cue: SfxCue) -> Optional[AudioSegment]:
         """Return a ready-to-mix clip for the cue (jitter and loud tail applied; level is set by the stitcher), or None."""
@@ -425,6 +448,14 @@ class SoundEffectService:
     def _pick_base(self, word: str) -> Tuple[Optional[AudioSegment], int]:
         if not isinstance(word, str) or not WORD_PATTERN.match(word):
             return None, -1
+        with self._word_lock(word):  # same word never generates concurrently; other words run in parallel
+            base, n = self._pick_base_locked(word)
+        if base is not None or word in self._needs_first:
+            with self._budget_lock:
+                self._needs_first.discard(word)
+        return base, n
+
+    def _pick_base_locked(self, word: str) -> Tuple[Optional[AudioSegment], int]:
         variants = settings.SFX_VARIANTS_PER_WORD
         last = self.last_variant.get(word)
         loaded: Dict[int, AudioSegment] = {}
@@ -438,10 +469,17 @@ class SoundEffectService:
         # Grow the variant pool first; otherwise reuse a cached one that isn't the last played
         reserved = False
         if missing and self.api_key and (not candidates or len(loaded) < variants):
+            cap = settings.SFX_MAX_GENERATIONS_PER_REQUEST
             with self._budget_lock:  # reserve before the network call; workers run concurrently
-                if self.generations_used < settings.SFX_MAX_GENERATIONS_PER_REQUEST:
+                # First clip for a word may use any budget; pool growth must leave room for unserved first clips
+                pending = len(self._needs_first - {word})
+                limit = cap if not loaded else cap - pending
+                if self.generations_used < limit:
                     self.generations_used += 1
                     reserved = True
+                elif not loaded and word not in self._exhausted_logged:
+                    self._exhausted_logged.add(word)
+                    logger.warning(f"SFX budget exhausted ({self.generations_used}/{cap}); no clip for {word}")
         if reserved:
             n = missing[0]
             clip = self._generate(word, n)
