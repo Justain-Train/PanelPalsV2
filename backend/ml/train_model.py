@@ -32,6 +32,29 @@ from sklearn.metrics import (
 logger = logging.getLogger(__name__)
 
 
+def build_models() -> Dict[str, Any]:
+    """Return fresh, unfitted instances of every candidate model."""
+    return {
+        "random_forest": RandomForestClassifier(
+            n_estimators=100,
+            max_depth=10,
+            min_samples_split=5,
+            random_state=42,
+            n_jobs=-1
+        ),
+        "gradient_boosting": GradientBoostingClassifier(
+            n_estimators=100,
+            max_depth=5,
+            learning_rate=0.1,
+            random_state=42
+        ),
+        "logistic_regression": LogisticRegression(
+            max_iter=1000,
+            random_state=42
+        ),
+    }
+
+
 class ModelTrainer:
     """
     Trains and evaluates classification models.
@@ -84,25 +107,7 @@ class ModelTrainer:
         )
         
         # Define models to train
-        models = {
-            "random_forest": RandomForestClassifier(
-                n_estimators=100,
-                max_depth=10,
-                min_samples_split=5,
-                random_state=42,
-                n_jobs=-1
-            ),
-            "gradient_boosting": GradientBoostingClassifier(
-                n_estimators=100,
-                max_depth=5,
-                learning_rate=0.1,
-                random_state=42
-            ),
-            "logistic_regression": LogisticRegression(
-                max_iter=1000,
-                random_state=42
-            ),
-        }
+        models = build_models()
         
         # Train and evaluate each model
         results = {}
@@ -174,7 +179,8 @@ class ModelTrainer:
         
         return metadata
     
-    def _compute_metrics(self, y_true, y_pred) -> Dict[str, float]:
+    @staticmethod
+    def _compute_metrics(y_true, y_pred) -> Dict[str, float]:
         """Compute classification metrics."""
         return {
             "accuracy": accuracy_score(y_true, y_pred),
