@@ -25,6 +25,14 @@ DECODE_WORKERS = min(8, os.cpu_count() or 1)
 # this only matters for a bad TTS response (keeps decoded PCM bounded).
 MAX_CLIP_SECONDS = 180
 
+# SFX level relative to the speech reference (mean dBFS of required clips)
+SFX_OFFSET_DB = {"soft": -14, "normal": -8, "loud": -3}
+SFX_PEAK_CEILING_DBFS = -1.0
+DEFAULT_SPEECH_DBFS = -20.0
+OVERLAY_LEAD_MS = 200  # overlay starts this long before its line
+OVERLAY_SPACING_MS = 250  # extra overlays on the same line
+OVERLAY_FADE_MS = 100  # fade-out when cut at the window end
+
 
 class AudioStitchingTimeoutError(Exception):
     """Raised when audio stitching times out."""
@@ -111,20 +119,43 @@ class AudioStitcher:
         # Sort by reading order to ensure correct sequence
         sorted_results = sorted(tts_results, key=lambda r: r.reading_order)
 
+        def decode_clip(data, label, optional):
+            try:
+                if not is_mp3(data):
+                    raise ValueError(f"{label} is not MP3 audio")
+                return AudioSegment.from_file(io.BytesIO(data), format="mp3", duration=MAX_CLIP_SECONDS)
+            except Exception as e:
+                if optional:
+                    logger.warning(f"Skipping optional {label}: {type(e).__name__}")
+                    return None
+                if not isinstance(e, ValueError):
+                    logger.error(f"Failed to load audio for {label}: {e}")
+                raise
+
         def decode(indexed_result):
             idx, result = indexed_result
             logger.debug(f"Decoding clip {idx + 1}/{len(sorted_results)}: order={result.reading_order}")
-            if not is_mp3(result.audio_bytes):
-                raise ValueError(f"Clip {idx + 1} is not MP3 audio")
-            try:
-                return AudioSegment.from_file(io.BytesIO(result.audio_bytes), format="mp3", duration=MAX_CLIP_SECONDS)
-            except Exception as e:
-                logger.error(f"Failed to load audio for clip {idx + 1}: {e}")
-                raise
+            return decode_clip(result.audio_bytes, f"clip {idx + 1}", getattr(result, "optional", False))
+
+        def decode_overlay(job):
+            idx, data, intensity = job
+            return idx, decode_clip(data, f"overlay for clip {idx + 1}", True), intensity
+
+        overlay_jobs = [
+            (idx, data, intensity)
+            for idx, result in enumerate(sorted_results)
+            for data, intensity in (getattr(result, "overlays", ()) or ())
+        ]
 
         # map() keeps input order; the first decode error propagates
         with ThreadPoolExecutor(max_workers=min(DECODE_WORKERS, len(sorted_results))) as pool:
-            segments = list(pool.map(decode, enumerate(sorted_results)))
+            decoded = list(pool.map(decode, enumerate(sorted_results)))
+            overlay_decoded = list(pool.map(decode_overlay, overlay_jobs)) if overlay_jobs else []
+
+        kept = [(idx, seg) for idx, seg in enumerate(decoded) if seg is not None]
+        if not kept:
+            raise ValueError("No decodable audio clips to stitch")
+        segments = [seg for _, seg in kept]
 
         # Common format (the first clip's) so raw frames can be joined directly
         first = segments[0]
@@ -141,14 +172,83 @@ class AudioStitcher:
 
         silence = normalize(AudioSegment.silent(duration=self.pause_duration_ms, frame_rate=frame_rate))
 
+        has_sfx = any(sorted_results[idx].optional for idx, _ in kept) or any(
+            seg is not None for _, seg, _ in overlay_decoded
+        )
+        speech_ref = DEFAULT_SPEECH_DBFS
+        if has_sfx:
+            speech_ref = self._speech_reference_dbfs(
+                [seg for idx, seg in kept if not sorted_results[idx].optional]
+            )
+
+        def leveled(segment: AudioSegment, intensity: str) -> Optional[AudioSegment]:
+            """Scale an SFX clip relative to speech, peak-capped; None if silent."""
+            peak = segment.max_dBFS
+            if segment.dBFS == float("-inf") or peak == float("-inf"):
+                return None
+            gain = speech_ref - segment.dBFS + SFX_OFFSET_DB.get(intensity, SFX_OFFSET_DB["normal"])
+            gain = min(gain, SFX_PEAK_CEILING_DBFS - peak)
+            return segment.apply_gain(gain)
+
         parts = []
-        for idx, segment in enumerate(segments):
-            parts.append(normalize(segment).raw_data)
-            if idx < len(segments) - 1:
+        part_bounds = []  # (start_byte, end_byte) of each kept clip in the joined data
+        offset = 0
+        for pos, (idx, segment) in enumerate(kept):
+            segment = normalize(segment)
+            if sorted_results[idx].optional:
+                segment = leveled(segment, getattr(sorted_results[idx], "intensity", "normal")) or segment
+            raw = segment.raw_data
+            parts.append(raw)
+            part_bounds.append((offset, offset + len(raw)))
+            offset += len(raw)
+            if pos < len(kept) - 1:
                 parts.append(silence.raw_data)
+                offset += len(silence.raw_data)
+
+        data = b"".join(parts)
+
+        overlays_by_idx = {}
+        for idx, seg, intensity in overlay_decoded:
+            if seg is not None:
+                overlays_by_idx.setdefault(idx, []).append((seg, intensity))
+
+        if overlays_by_idx:
+            buf = bytearray(data)
+            frame_bytes = sample_width * channels
+            pause_bytes = len(silence.raw_data)
+            last_pos = len(kept) - 1
+            for pos, (idx, _) in enumerate(kept):
+                items = overlays_by_idx.get(idx)
+                if not items:
+                    continue
+                start, end = part_bounds[pos]
+                pre_bytes = pause_bytes if pos > 0 else 0
+                post_bytes = pause_bytes if pos < last_pos else 0
+                win_start, win_end = start - pre_bytes, end + post_bytes
+                window = AudioSegment(
+                    data=bytes(buf[win_start:win_end]),
+                    sample_width=sample_width, frame_rate=frame_rate, channels=channels,
+                )
+                pre_ms = self.pause_duration_ms if pos > 0 else 0
+                for n, (seg, intensity) in enumerate(items):
+                    shaped = leveled(normalize(seg), intensity)
+                    if shaped is None:
+                        continue
+                    at = max(0, pre_ms - OVERLAY_LEAD_MS) + n * OVERLAY_SPACING_MS
+                    room = len(window) - at
+                    if room <= 0:
+                        continue
+                    if len(shaped) > room:
+                        shaped = shaped[:room].fade_out(min(OVERLAY_FADE_MS, room))
+                    window = window.overlay(shaped, position=at)
+                mixed = window.raw_data
+                mixed = mixed[: win_end - win_start]
+                mixed = mixed[: len(mixed) - len(mixed) % frame_bytes]
+                buf[win_start:win_start + len(mixed)] = mixed
+            data = bytes(buf)
 
         combined_audio = AudioSegment(
-            data=b"".join(parts),
+            data=data,
             sample_width=sample_width,
             frame_rate=frame_rate,
             channels=channels
@@ -164,6 +264,18 @@ class AudioStitcher:
 
         return output_bytes, duration_ms
     
+    @staticmethod
+    def _speech_reference_dbfs(segments: List[AudioSegment]) -> float:
+        """Length-weighted mean dBFS of the speech clips (fallback if none/silent)."""
+        total = weighted = 0.0
+        for segment in segments:
+            level = segment.dBFS
+            if level == float("-inf") or len(segment) <= 0:
+                continue
+            total += len(segment)
+            weighted += level * len(segment)
+        return weighted / total if total else DEFAULT_SPEECH_DBFS
+
     def stitch_audio_clips_to_file(
         self,
         tts_results: List[TTSResult],

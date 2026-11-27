@@ -8,6 +8,7 @@ import logging
 import asyncio
 import io
 import re
+from dataclasses import replace
 from typing import List, Optional
 from PIL import Image
 from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException, status
@@ -18,6 +19,8 @@ from backend.config import settings
 from backend.security import enforce_request_limits
 from backend.services.audio_tags import tag_panel, apply_tags
 from backend.services.timing import StageTimer
+from backend.services.sfx import detect_sfx, strip_dialogue_sfx, SoundEffectService
+from backend.services.tts import TTSResult
 from backend.services import (
     GoogleVisionOCRService,
     TextBubbleGrouper,
@@ -29,6 +32,8 @@ from backend.services import (
 )
 
 logger = logging.getLogger(__name__)
+
+SFX_FETCH_CONCURRENCY = 2
 
 router = APIRouter(prefix="/process", tags=["processing"])
 
@@ -163,6 +168,65 @@ def preprocess_text(text: str) -> str:
     
     preprocessor = get_text_preprocessor()
     return preprocessor.preprocess_for_tts(text, expressive=settings.TTS_SENTENCE_CASE)
+
+
+def _position(panel_id: int, box) -> tuple:
+    """(panel order, bbox top) used to place sound effects among dialogue."""
+    return (panel_id, getattr(box, "top", 0) if box is not None else 0)
+
+
+async def _fetch_sfx_clips(service: SoundEffectService, cues: list) -> list:
+    """Fetch clips (2 at a time, off the event loop). Returns [(cue, mp3 bytes)]; failures are dropped."""
+    semaphore = asyncio.Semaphore(SFX_FETCH_CONCURRENCY)
+
+    def render(cue) -> Optional[bytes]:
+        clip = service.get_clip(cue)
+        if clip is None:
+            return None
+        buffer = io.BytesIO()
+        clip.export(buffer, format="mp3")
+        return buffer.getvalue()
+
+    async def fetch(cue):
+        async with semaphore:
+            try:
+                data = await asyncio.to_thread(render, cue)
+            except Exception as e:
+                logger.warning(f"SFX clip failed: {type(e).__name__}")
+                return None
+        return (cue, data) if data else None
+
+    results = await asyncio.gather(*(fetch(cue) for cue in cues), return_exceptions=True)
+    return [r for r in results if isinstance(r, tuple)]
+
+
+def _merge_sfx(tts_results: List[TTSResult], speech_positions: list, sfx_clips: list) -> List[TTSResult]:
+    """Attach each effect to the first line at/after it (mixed under that line); trailing ones are appended."""
+    if not sfx_clips:
+        return tts_results
+    speech = {r.reading_order: r for r in tts_results}
+    attached = {}  # reading_order -> [(position, overlay)]
+    trailing = []
+    for cue, data in sfx_clips:
+        key = _position(cue.panel_id, cue.bbox)
+        slot = next((i for i, pos in enumerate(speech_positions) if pos >= key and (i + 1) in speech), None)
+        if slot is None:
+            trailing.append((key, data, cue.intensity))
+        else:
+            attached.setdefault(slot + 1, []).append((key, (data, cue.intensity)))
+
+    merged = []
+    for result in tts_results:
+        items = sorted(attached.get(result.reading_order, []), key=lambda item: item[0])
+        if items:
+            result = replace(result, overlays=result.overlays + tuple(o for _, o in items))
+        merged.append(result)
+
+    voice_id = tts_results[0].voice_id if tts_results else ""
+    next_order = max((r.reading_order for r in tts_results), default=0) + 1
+    for n, (_, data, intensity) in enumerate(sorted(trailing, key=lambda item: item[0]), start=next_order):
+        merged.append(TTSResult(text="", audio_bytes=data, reading_order=n, voice_id=voice_id, optional=True, intensity=intensity))
+    return merged
 
 
 @router.post(
@@ -327,6 +391,7 @@ async def process_chapter(
 
         logger.info("Classifying text bubbles (dialogue vs background)")
         filtered_bubble_groups = []
+        sfx_cues = []
         
         for image_idx, image_bubbles in enumerate(bubble_groups):
             if not image_bubbles:
@@ -348,6 +413,14 @@ async def process_chapter(
             # Sound words (SOB, GIGGLE...) in or next to dialogue → audio tags
             if settings.TTS_AUDIO_TAGS:
                 tag_panel(filtered_bubbles, background_bubbles)
+
+            # Physical sound effects (BANG, KNOCK...) become optional audio clips
+            if settings.SFX_ENABLED:
+                try:
+                    sfx_cues.extend(strip_dialogue_sfx(filtered_bubbles, image_idx))
+                    sfx_cues.extend(detect_sfx(background_bubbles, image_idx, image_width * image_height))
+                except Exception as e:
+                    logger.warning(f"SFX detection failed for panel {image_idx}: {type(e).__name__}")
 
             filtered_bubble_groups.append(filtered_bubbles)
             logger.info(
@@ -382,6 +455,7 @@ async def process_chapter(
         
         logger.info("Preprocessing text for TTS")
         preprocessed_texts = []
+        speech_positions = []  # (panel, top) of each TTS line, for placing sound effects
         for bubble in text_bubbles:
 
             preprocessed = preprocess_text(bubble.text)
@@ -391,6 +465,7 @@ async def process_chapter(
                 preprocessed = apply_tags(preprocessed, bubble.audio_tags)
             if preprocessed:  # Only include non-empty text
                 preprocessed_texts.append(preprocessed)
+                speech_positions.append(_position(bubble.panel_id, bubble.bounding_box))
         
         if not preprocessed_texts:
             raise HTTPException(
@@ -411,39 +486,63 @@ async def process_chapter(
             )
 
         
-        logger.info(f"Generating TTS for {len(preprocessed_texts)} bubbles")
+        sfx_task = None
         try:
-            tts_results = await tts_service.generate_speech_batch(
-                preprocessed_texts,
-                voice_id = "onwK4e9ZLuTAKqWW03F9"
-            )
-            timer.lap("tts")
-        except Exception as e:
-            logger.error(f"TTS generation failed for chapter {chapter_id}: {e}")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=client_error_detail("TTS generation failed", e)
-            )
-        
-        if not tts_results:
-            logger.error(f"TTS generated no audio for chapter {chapter_id}")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="TTS generation produced no audio. Please try again."
-            )
-        
-        logger.info(f"Generated {len(tts_results)} audio clips")
+            if settings.SFX_ENABLED and sfx_cues and settings.SFX_MAX_CLIPS_PER_CHAPTER > 0:
+                sfx_cues = sfx_cues[:settings.SFX_MAX_CLIPS_PER_CHAPTER]
+                logger.info(f"Fetching {len(sfx_cues)} sound effects alongside TTS")
+                try:
+                    sfx_task = asyncio.create_task(_fetch_sfx_clips(SoundEffectService(), sfx_cues))
+                except Exception as e:
+                    logger.warning(f"Sound effects unavailable: {type(e).__name__}")
 
-        # Lines still without audio after retries (1-based reading order). The
-        # chapter is returned without them rather than failing, but reported.
-        returned_orders = {result.reading_order for result in tts_results}
-        missing_lines = [n for n in range(1, len(preprocessed_texts) + 1) if n not in returned_orders]
-        if missing_lines:
-            logger.warning(
-                f"Chapter {chapter_id} is missing audio for {len(missing_lines)}/"
-                f"{len(preprocessed_texts)} lines: {missing_lines}"
-            )
+            logger.info(f"Generating TTS for {len(preprocessed_texts)} bubbles")
+            try:
+                tts_results = await tts_service.generate_speech_batch(
+                    preprocessed_texts,
+                    voice_id = "onwK4e9ZLuTAKqWW03F9"
+                )
+                timer.lap("tts")
+            except Exception as e:
+                if sfx_task:
+                    sfx_task.cancel()
+                logger.error(f"TTS generation failed for chapter {chapter_id}: {e}")
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=client_error_detail("TTS generation failed", e)
+                )
         
+            if not tts_results:
+                logger.error(f"TTS generated no audio for chapter {chapter_id}")
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="TTS generation produced no audio. Please try again."
+                )
+        
+            logger.info(f"Generated {len(tts_results)} audio clips")
+
+            # Lines still without audio after retries (1-based reading order). The
+            # chapter is returned without them rather than failing, but reported.
+            returned_orders = {result.reading_order for result in tts_results if not result.optional}
+            missing_lines = [n for n in range(1, len(preprocessed_texts) + 1) if n not in returned_orders]
+            if missing_lines:
+                logger.warning(
+                    f"Chapter {chapter_id} is missing audio for {len(missing_lines)}/"
+                    f"{len(preprocessed_texts)} lines: {missing_lines}"
+                )
+        
+            if sfx_task:
+                try:
+                    sfx_clips = await sfx_task
+                    tts_results = _merge_sfx(tts_results, speech_positions, sfx_clips)
+                    logger.info(f"Mixed {len(sfx_clips)} sound effects into chapter {chapter_id}")
+                except Exception as e:
+                    logger.warning(f"Sound effects skipped for chapter {chapter_id}: {type(e).__name__}")
+                timer.lap("sfx")
+        finally:
+            if sfx_task and not sfx_task.done():
+                sfx_task.cancel()
+
         logger.info("Stitching audio clips")
         try:
             # One pass: the duration comes from the stitched audio, no second decode

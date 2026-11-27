@@ -140,6 +140,9 @@ class TTSResult:
     audio_bytes: bytes
     reading_order: int
     voice_id: str
+    optional: bool = False  # e.g. sound effects: skipped, not fatal, if they can't be decoded
+    overlays: tuple = ()  # (mp3_bytes, intensity) pairs mixed under this line by the stitcher
+    intensity: str = "normal"  # loudness tier for standalone optional (SFX) clips
     
     def __post_init__(self):
         """Validate audio bytes."""

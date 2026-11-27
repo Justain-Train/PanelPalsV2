@@ -1,0 +1,406 @@
+"""SFX timeline wiring: _merge_sfx, _fetch_sfx_clips, stitcher skip, router flow. No network."""
+
+import asyncio
+import io
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+from fastapi.testclient import TestClient
+from pydub import AudioSegment
+from pydub.generators import Sine
+
+from backend.main import app
+from backend.routers import process as proc
+from backend.routers.process import _fetch_sfx_clips, _merge_sfx
+from backend.services import BoundingBox, OCRResult, TextBubble, TTSResult
+from backend.services.audio import AudioStitcher
+from backend.services.sfx import SfxCue
+
+from backend.tests.test_process_endpoint import _apply_real_limits, _png_bytes
+
+
+def _mp3(ms=300):
+    buf = io.BytesIO()
+    Sine(440).to_audio_segment(duration=ms).apply_gain(-10).export(buf, format="mp3")
+    return buf.getvalue()
+
+
+def _cue(panel, top, word="BANG", intensity="normal"):
+    return SfxCue(word=word, intensity=intensity, panel_id=panel, bbox=SimpleNamespace(top=top))
+
+
+def _speech(n):
+    return [TTSResult(text=f"line{i}", audio_bytes=b"s", reading_order=i, voice_id="v") for i in range(1, n + 1)]
+
+
+def _labels(results):
+    """One label per result: text (+ attached overlay data) or standalone 'sfx:<data>'."""
+    out = []
+    for r in results:
+        if r.optional:
+            out.append(f"sfx:{r.audio_bytes.decode()}")
+        else:
+            out.append(r.text + "".join(f"+{d.decode()}" for d, _ in r.overlays))
+    return out
+
+
+# ---------------------------------------------------------------- _merge_sfx
+
+@pytest.mark.unit
+class TestMergeSfx:
+    POS = [(0, 10), (0, 200), (1, 50)]
+
+    def test_no_cues_is_identity(self):
+        speech = _speech(3)
+        assert _merge_sfx(speech, self.POS, []) is speech
+
+    def test_between_lines_same_panel(self):
+        out = _merge_sfx(_speech(3), self.POS, [(_cue(0, 100), b"A")])
+        assert _labels(out) == ["line1", "line2+A", "line3"]
+
+    def test_across_panels(self):
+        out = _merge_sfx(_speech(3), self.POS, [(_cue(1, 10), b"A")])
+        assert _labels(out) == ["line1", "line2", "line3+A"]
+
+    def test_after_last_line_goes_to_end(self):
+        out = _merge_sfx(_speech(3), self.POS, [(_cue(5, 0), b"A")])
+        assert _labels(out) == ["line1", "line2", "line3", "sfx:A"]
+
+    def test_before_first_line(self):
+        out = _merge_sfx(_speech(3), self.POS, [(_cue(0, 0), b"A")])
+        assert _labels(out)[0] == "line1+A"
+        assert len(out) == 3
+
+    def test_multiple_cues_same_slot_sorted(self):
+        clips = [(_cue(0, 150), b"B"), (_cue(0, 50), b"A")]
+        out = _merge_sfx(_speech(3), self.POS, clips)
+        assert _labels(out) == ["line1", "line2+A+B", "line3"]
+
+    def test_renumbered_contiguous_and_optional_flags(self):
+        out = _merge_sfx(_speech(3), self.POS, [(_cue(0, 100), b"A"), (_cue(9, 0), b"Z")])
+        assert [r.reading_order for r in out] == [1, 2, 3, 4]
+        assert [r.optional for r in out] == [False, False, False, True]
+        assert out[1].overlays == ((b"A", "normal"),)
+        assert out[3].text == ""
+
+    def test_does_not_mutate_inputs(self):
+        speech = _speech(3)
+        _merge_sfx(speech, self.POS, [(_cue(0, 100), b"A")])
+        assert [r.reading_order for r in speech] == [1, 2, 3]
+        assert all(r.overlays == () for r in speech)
+
+    def test_missing_line_positions_longer_than_results(self):
+        # line 2 failed TTS: positions has 3 entries, results only 2
+        speech = [_speech(3)[0], _speech(3)[2]]
+        out = _merge_sfx(speech, self.POS, [(_cue(0, 100), b"A")])
+        assert _labels(out) == ["line1", "line3+A"]
+        assert [r.reading_order for r in out] == [1, 3]
+
+    def test_cue_for_missing_line_attaches_to_next_available(self):
+        speech = [_speech(3)[0], _speech(3)[2]]
+        out = _merge_sfx(speech, self.POS, [(_cue(0, 150), b"A")])
+        assert _labels(out) == ["line1", "line3+A"]
+
+    def test_cue_without_bbox_sorts_first_in_panel(self):
+        cue = SfxCue(word="BANG", intensity="normal", panel_id=0, bbox=None)
+        out = _merge_sfx(_speech(3), self.POS, [(cue, b"A")])
+        assert _labels(out)[0] == "line1+A"
+
+    def test_overlay_carries_cue_intensity(self):
+        out = _merge_sfx(_speech(3), self.POS, [(_cue(0, 100, intensity="loud"), b"A")])
+        assert out[1].overlays == ((b"A", "loud"),)
+
+    @pytest.mark.parametrize("intensity", ["soft", "loud"])
+    def test_trailing_standalone_keeps_intensity(self, intensity):
+        out = _merge_sfx(_speech(3), self.POS, [(_cue(5, 0, intensity=intensity), b"A")])
+        assert out[-1].optional and out[-1].intensity == intensity
+        assert out[-1].reading_order == 4
+
+    def test_multiple_trailing_ordered_after_max_order(self):
+        clips = [(_cue(7, 0), b"B"), (_cue(5, 0), b"A")]
+        out = _merge_sfx(_speech(3), self.POS, clips)
+        assert _labels(out)[3:] == ["sfx:A", "sfx:B"]
+        assert [r.reading_order for r in out] == [1, 2, 3, 4, 5]
+
+    def test_reading_order_unchanged_without_trailing(self):
+        out = _merge_sfx(_speech(3), self.POS, [(_cue(0, 100), b"A"), (_cue(0, 5), b"B")])
+        assert [r.reading_order for r in out] == [1, 2, 3]
+        assert len(out) == 3
+
+    def test_empty_results_all_trailing(self):
+        out = _merge_sfx([], self.POS, [(_cue(0, 1), b"A")])
+        assert len(out) == 1 and out[0].optional
+
+
+# ------------------------------------------------------------ _fetch_sfx_clips
+
+class _FakeClip:
+    def __init__(self, data=b"mp3data"):
+        self.data = data
+
+    def export(self, buf, format):
+        assert format == "mp3"
+        buf.write(self.data)
+
+
+@pytest.mark.unit
+class TestFetchSfxClips:
+    def test_drops_none_and_raising(self):
+        def get_clip(cue):
+            if cue.word == "NONE":
+                return None
+            if cue.word == "BOOM":
+                raise RuntimeError("secret-key-xyz")
+            return _FakeClip()
+
+        service = SimpleNamespace(get_clip=get_clip)
+        cues = [_cue(0, 1, "BANG"), _cue(0, 2, "NONE"), _cue(0, 3, "BOOM"), _cue(0, 4, "KNOCK")]
+        out = asyncio.run(_fetch_sfx_clips(service, cues))
+        assert [c.word for c, _ in out] == ["BANG", "KNOCK"]
+        assert all(d == b"mp3data" for _, d in out)
+
+    def test_empty_export_dropped(self):
+        service = SimpleNamespace(get_clip=lambda cue: _FakeClip(b""))
+        assert asyncio.run(_fetch_sfx_clips(service, [_cue(0, 1)])) == []
+
+    def test_concurrency_capped_at_two(self):
+        lock = threading.Lock()
+        state = {"now": 0, "peak": 0}
+
+        def get_clip(cue):
+            with lock:
+                state["now"] += 1
+                state["peak"] = max(state["peak"], state["now"])
+            time.sleep(0.05)
+            with lock:
+                state["now"] -= 1
+            return _FakeClip()
+
+        cues = [_cue(0, i) for i in range(8)]
+        out = asyncio.run(_fetch_sfx_clips(SimpleNamespace(get_clip=get_clip), cues))
+        assert len(out) == 8
+        assert state["peak"] <= 2
+
+
+# ------------------------------------------------------------------- stitcher
+
+@pytest.mark.unit
+class TestStitcherOptional:
+    def test_skips_undecodable_optional_clip(self):
+        good, bad = _mp3(400), b"ID3" + b"\x00" * 20  # passes is_mp3, fails decode
+        clips = [
+            TTSResult(text="a", audio_bytes=good, reading_order=1, voice_id="v"),
+            TTSResult(text="", audio_bytes=bad, reading_order=2, voice_id="v", optional=True),
+            TTSResult(text="", audio_bytes=b"notmp3", reading_order=3, voice_id="v", optional=True),
+        ]
+        out, ms = AudioStitcher(pause_duration_ms=100).stitch_audio_clips_with_duration(clips)
+        assert 300 <= ms < 700  # only the good clip survived
+
+    def test_required_undecodable_clip_still_fails(self):
+        clips = [
+            TTSResult(text="a", audio_bytes=_mp3(), reading_order=1, voice_id="v"),
+            TTSResult(text="b", audio_bytes=b"ID3" + b"\x00" * 20, reading_order=2, voice_id="v"),
+        ]
+        with pytest.raises(Exception):
+            AudioStitcher(pause_duration_ms=100).stitch_audio_clips_with_duration(clips)
+
+    def test_required_non_mp3_still_fails(self):
+        clips = [TTSResult(text="b", audio_bytes=b"notmp3", reading_order=1, voice_id="v")]
+        with pytest.raises(ValueError):
+            AudioStitcher().stitch_audio_clips_with_duration(clips)
+
+    def test_all_optional_undecodable_raises(self):
+        clips = [TTSResult(text="", audio_bytes=b"junk", reading_order=1, voice_id="v", optional=True)]
+        with pytest.raises(ValueError):
+            AudioStitcher().stitch_audio_clips_with_duration(clips)
+
+
+# --------------------------------------------------------------------- router
+
+def _bb(top, bottom=None):
+    bottom = bottom if bottom is not None else top + 20
+    return BoundingBox([{"x": 10, "y": top}, {"x": 90, "y": top}, {"x": 90, "y": bottom}, {"x": 10, "y": bottom}])
+
+
+def _bubbles():
+    return [
+        TextBubble(text="Hello there", bounding_box=_bb(10), reading_order=1, panel_id=0),
+        TextBubble(text="BANG !", bounding_box=_bb(100), reading_order=2, panel_id=0),
+        TextBubble(text="BANG !", bounding_box=_bb(150, 170), reading_order=3, panel_id=0),
+        TextBubble(text="Good bye", bounding_box=_bb(200), reading_order=4, panel_id=0),
+    ]
+
+
+def _classifier():
+    def split(bubbles, w, h, image=None):
+        dialogue = [b for b in bubbles if "BANG" not in b.text]
+        return dialogue, [b for b in bubbles if "BANG" in b.text]
+    return SimpleNamespace(
+        collect_ml_data=False,
+        ml_data_collector=SimpleNamespace(output_dir="unused"),
+        split_text_bubbles=split,
+    )
+
+
+@pytest.fixture
+def router_env():
+    ocr = [[OCRResult(text="x", bounding_box=_bb(10), confidence=0.9)]]
+    captured = {}
+
+    async def tts(texts, voice_id=None):
+        return [TTSResult(text=t, audio_bytes=b"S", reading_order=i + 1, voice_id="v")
+                for i, t in enumerate(texts)]
+
+    def stitch(results, output_format="mp3"):
+        captured["results"] = list(results)
+        return b"final-mp3", 1000
+
+    with patch.object(proc, "settings") as settings, \
+            patch.object(proc, "get_ocr_service") as get_ocr, \
+            patch.object(proc, "get_text_grouper") as get_grouper, \
+            patch.object(proc, "get_tts_service") as get_tts, \
+            patch.object(proc, "get_audio_stitcher") as get_stitcher, \
+            patch.object(proc, "get_text_box_classifier", new=_classifier), \
+            patch.object(proc, "SoundEffectService") as sfx_cls:
+        settings.GOOGLE_VISION_CONFIGURED = True
+        settings.ELEVENLABS_CONFIGURED = True
+        settings.AUDIO_SAMPLE_RATE = 44100
+        settings.DEBUG = False
+        _apply_real_limits(settings)
+        settings.SFX_ENABLED = False
+        settings.SFX_MAX_CLIPS_PER_CHAPTER = 10
+        get_ocr.return_value.detect_text_batch = Mock(return_value=ocr)
+        get_grouper.return_value.group_into_bubbles.return_value = _bubbles()
+        get_tts.return_value.generate_speech_batch = tts
+        get_stitcher.return_value.stitch_audio_clips_with_duration = stitch
+        sfx_cls.return_value.get_clip.side_effect = lambda cue: AudioSegment.silent(duration=200)
+        yield SimpleNamespace(settings=settings, sfx_cls=sfx_cls, captured=captured,
+                              get_tts=get_tts)
+
+
+def _post():
+    files = [("images", ("p.png", io.BytesIO(_png_bytes(120, 300)), "image/png"))]
+    return TestClient(app).post("/process/chapter", data={"chapter_id": "c1"}, files=files)
+
+
+@pytest.mark.integration
+class TestRouterSfx:
+    def test_disabled_never_constructs_service_and_output_unchanged(self, router_env):
+        resp = _post()
+        assert resp.status_code == 200
+        assert resp.content == b"final-mp3"
+        router_env.sfx_cls.assert_not_called()
+        results = router_env.captured["results"]
+        assert [r.text for r in results] == ["Hello there", "Good bye"]
+        assert not any(r.optional for r in results)
+
+    def test_enabled_places_clip_between_neighbours(self, router_env):
+        router_env.settings.SFX_ENABLED = True
+        resp = _post()
+        assert resp.status_code == 200
+        results = router_env.captured["results"]
+        assert [r.optional for r in results] == [False, False]
+        assert [r.text for r in results] == ["Hello there", "Good bye"]
+        assert [r.reading_order for r in results] == [1, 2]
+        assert results[0].overlays == ()
+        assert len(results[1].overlays) == 1
+        assert results[1].overlays[0][1] == "normal"
+        router_env.sfx_cls.assert_called_once()
+
+    def test_cap_enforced(self, router_env):
+        router_env.settings.SFX_ENABLED = True
+        # two distinct cues: BANG and KNOCK
+        bubbles = _bubbles()
+        bubbles[2] = TextBubble(text="KNOCK !", bounding_box=_bb(400, 420), reading_order=3, panel_id=0)
+        with patch.object(proc, "get_text_grouper") as g:
+            g.return_value.group_into_bubbles.return_value = bubbles
+            router_env.settings.SFX_MAX_CLIPS_PER_CHAPTER = 1
+            # classifier treats KNOCK as dialogue unless told; widen it
+            def split(bs, w, h, image=None):
+                return ([b for b in bs if "BANG" not in b.text and "KNOCK" not in b.text],
+                        [b for b in bs if "BANG" in b.text or "KNOCK" in b.text])
+            with patch.object(proc, "get_text_box_classifier",
+                              new=lambda: SimpleNamespace(collect_ml_data=False,
+                                                          ml_data_collector=SimpleNamespace(output_dir="u"),
+                                                          split_text_bubbles=split)):
+                resp = _post()
+        assert resp.status_code == 200
+        results = router_env.captured["results"]
+        assert sum(len(r.overlays) + r.optional for r in results) == 1
+        assert router_env.sfx_cls.return_value.get_clip.call_count == 1
+
+    def test_cap_zero_skips_service(self, router_env):
+        router_env.settings.SFX_ENABLED = True
+        router_env.settings.SFX_MAX_CLIPS_PER_CHAPTER = 0
+        assert _post().status_code == 200
+        router_env.sfx_cls.assert_not_called()
+
+    def test_sfx_service_failure_still_200(self, router_env):
+        router_env.settings.SFX_ENABLED = True
+        router_env.sfx_cls.return_value.get_clip.side_effect = RuntimeError("boom")
+        resp = _post()
+        assert resp.status_code == 200
+        assert not any(r.optional for r in router_env.captured["results"])
+
+    def test_sfx_constructor_failure_still_200(self, router_env):
+        router_env.settings.SFX_ENABLED = True
+        router_env.sfx_cls.side_effect = RuntimeError("no key")
+        resp = _post()
+        assert resp.status_code == 200
+
+    def test_sfx_task_cancelled_when_tts_returns_nothing(self, router_env):
+        router_env.settings.SFX_ENABLED = True
+        state = {}
+
+        async def no_audio(texts, voice_id=None):
+            await asyncio.sleep(0)
+            return []
+
+        async def slow_fetch(service, cues):
+            state["started"] = True
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                state["cancelled"] = True
+                raise
+
+        router_env.get_tts.return_value.generate_speech_batch = no_audio
+        with patch.object(proc, "_fetch_sfx_clips", new=slow_fetch):
+            resp = _post()
+        assert resp.status_code == 500
+        assert state.get("cancelled") is True
+
+
+@pytest.mark.integration
+class TestRouterEdgeSfx:
+    def _setup(self, router_env):
+        bubbles = [TextBubble(text="DING HELLO", bounding_box=_bb(10), reading_order=1, panel_id=0)]
+        router_env.get_tts  # fixture handle
+        return bubbles
+
+    def test_enabled_strips_edge_sfx_and_overlays(self, router_env):
+        router_env.settings.SFX_ENABLED = True
+        bubbles = self._setup(router_env)
+        with patch.object(proc, "get_text_grouper") as g:
+            g.return_value.group_into_bubbles.return_value = bubbles
+            resp = _post()
+        assert resp.status_code == 200
+        results = router_env.captured["results"]
+        assert [r.text for r in results] == ["HELLO"]
+        assert len(results[0].overlays) == 1
+        router_env.sfx_cls.return_value.get_clip.assert_called_once()
+        assert router_env.sfx_cls.return_value.get_clip.call_args[0][0].word == "DING"
+
+    def test_disabled_text_untouched(self, router_env):
+        bubbles = self._setup(router_env)
+        with patch.object(proc, "get_text_grouper") as g:
+            g.return_value.group_into_bubbles.return_value = bubbles
+            resp = _post()
+        assert resp.status_code == 200
+        results = router_env.captured["results"]
+        assert [r.text for r in results] == ["DING HELLO"]
+        assert results[0].overlays == ()
+        router_env.sfx_cls.assert_not_called()

@@ -79,6 +79,32 @@ class Settings(BaseSettings):
         default=30_000,
         description="Max characters sent to TTS per chapter (caps credit spend; real chapters are under 10k). 0 disables"
     )
+
+    # Sound effects (generated with ElevenLabs sound-generation; off by default)
+    SFX_ENABLED: bool = Field(
+        default=False,
+        description="Mix generated sound effects (BANG, KNOCK...) into the chapter audio"
+    )
+    SFX_CACHE_DIR: str = Field(
+        default=".cache/sfx",
+        description="Directory where generated sound-effect clips are cached"
+    )
+    SFX_VARIANTS_PER_WORD: int = Field(
+        default=3, ge=1, le=5,
+        description="Cached variants per SFX word; the same variant is not played twice in a row"
+    )
+    SFX_MAX_GENERATIONS_PER_REQUEST: int = Field(
+        default=8, ge=0,
+        description="Max new sound clips generated per request (cache misses only). 0 = cache only"
+    )
+    SFX_MAX_CLIPS_PER_CHAPTER: int = Field(
+        default=40, ge=0,
+        description="Max sound effects mixed into one chapter"
+    )
+    SFX_DURATION_SECONDS: float = Field(
+        default=1.0, ge=0.5, le=5.0,
+        description="Length of each generated sound effect"
+    )
     
     # Audio Processing
     AUDIO_PAUSE_DURATION_MS: int = Field(

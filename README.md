@@ -121,6 +121,25 @@ All settings are in `backend/config.py` and documented in `.env.example`. The mo
 | `TTS_MAX_AUDIO_BYTES` / `OCR_MAX_WORDS_PER_IMAGE` | `3000000` / `3000` | Caps on provider responses |
 | `ML_COLLECT_DATA` | `false` | Save classified bubbles to `backend/ml/ml_data/raw` during requests |
 
+## Sound effects (experimental)
+
+Off by default. With `SFX_ENABLED=true`, physical sound words (BANG, KNOCK, CRASH...) become short ElevenLabs-generated clips mixed into the chapter audio. Each effect is overlaid *under* the next spoken line (not inserted as a gap), starting `OVERLAY_LEAD_MS` early; extra effects on one line are spaced `OVERLAY_SPACING_MS` apart and faded at the window end. Trailing effects with no later line are appended at the end. Clips are fetched in parallel with TTS; any failure just drops that effect and never fails the request.
+
+- **Loudness**: gain is relative to the line's speech level plus `SFX_OFFSET_DB` per intensity (soft -14, normal -8, loud -3 dB), capped at `SFX_PEAK_CEILING_DBFS`. Intensity comes from bubble size, stretched letters and `!`. Clips quieter than -60 dBFS are rejected as failed generations. These constants live in `backend/services/audio.py`.
+- **Edge words**: SFX words at the start or end of a spoken bubble ("DING YOU EARNED 18 RP", "BEEP SKILL LEVEL 1") are stripped from the dialogue and become cues placed just before/after that bubble's line (max 2 per edge). Mid-sentence words are never touched. A bubble that is only SFX words is dropped from speech.
+- **Known limitations**: when a bubble has both an emotion word and an SFX word, the order of the two is not preserved; a character name at a bubble's start ("BANG IS MY NAME") is stripped as an effect.
+
+| Variable | Default | Description |
+|---|---|---|
+| `SFX_ENABLED` | `false` | Master switch |
+| `SFX_CACHE_DIR` | `.cache/sfx` | Generated clips are cached here and reused across requests |
+| `SFX_VARIANTS_PER_WORD` | `3` | Cached variants per word; the same one is not played twice in a row |
+| `SFX_MAX_GENERATIONS_PER_REQUEST` | `8` | Cap on new (paid) generations per request; `0` = cache only |
+| `SFX_MAX_CLIPS_PER_CHAPTER` | `40` | Cap on effects mixed into one chapter |
+| `SFX_DURATION_SECONDS` | `1.0` | Length of each effect |
+
+Prompts are neutral (the word and loudness only, no story context). A possible follow-up is feeding panel context into the prompt.
+
 ## Security
 
 - **API keys**: `X-API-Key` checked against `API_KEYS` (JSON list, e.g. `["key1","key2"]`) with a constant-time comparison. With no keys and `DEBUG=false` the endpoint returns 503 instead of running open. Generate keys with `openssl rand -hex 32`.
