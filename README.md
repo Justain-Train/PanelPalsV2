@@ -194,6 +194,27 @@ pytest --no-cov -m unit      # fast unit tests only
 
 `backend/tests/test_live_pipeline.py` and `test_multi_panel_pipeline.py` are scripts that call a running server (paid API calls); pytest skips them - run them directly.
 
+## Background ambience (experimental)
+
+Off by default. With `AMBIENCE_ENABLED=true`, quiet looping beds (rain, night, crowd, forest, room, wind, system) play under the narration of a scene. Panels are grouped into scenes by caption time markers, brightness jumps and fade/blank panels; keyword rules on captions and dialogue (plus detected sound words) pick one bed per scene. Beds are looped with a crossfade, faded in/out, set `AMBIENCE_OFFSET_DB` below the speech level and dipped `AMBIENCE_DUCK_DB` further while a line is spoken. No network calls happen during a request: beds come from a pre-built local library, and any failure just means no ambience.
+
+| Variable | Default | Description |
+|---|---|---|
+| `AMBIENCE_ENABLED` | `false` | Master switch |
+| `AMBIENCE_LIBRARY_DIR` | `.cache/ambience` | Directory of pre-built `<bed>_<n>.mp3` files |
+| `AMBIENCE_OFFSET_DB` | `-22` | Level vs narration (-40 to -10) |
+| `AMBIENCE_DUCK_DB` | `4` | Extra dip under speech (0 to 12) |
+
+**Building the library (one-off, you run it; it spends ElevenLabs credits):**
+
+1. Dry run, no network: `python -m backend.scripts.build_ambience_library` (prints the planned files and call count).
+2. Generate: `python -m backend.scripts.build_ambience_library --confirm`. Options: `--out`, `--variants` (1-5, default 3), `--seconds` (default 20), `--beds rain night`. Existing files are skipped, at most 30 calls per run, silent or invalid responses are not saved. The exit code is non-zero if any call failed.
+3. Set `AMBIENCE_ENABLED=true`.
+
+Silence is intentional: weak or conflicting keyword evidence, or a missing bed file, gives no ambience for that scene.
+
+Limitations: keyword rules only (no image understanding); the maximum clip length of the sound-generation API is not verified, so the script keeps clips to 22 seconds or less; loops of generated audio can be audible on long scenes.
+
 ## Project structure
 
 ```
@@ -207,11 +228,13 @@ backend/
 │   ├── text_grouping.py    # words → bubbles
 │   ├── text_box_classifier.py, language_features.py   # dialogue classifier + features
 │   ├── audio_tags.py       # sound words → audio tags
+│   ├── ambience.py, scenes.py                         # ambience beds + scene segmentation
 │   ├── bubble_continuation.py                         # page-break merging
 │   ├── text_preprocessing.py, tts.py, audio.py        # TTS text, ElevenLabs, stitching
 │   └── timing.py           # per-stage timings
 ├── ml/                     # data collection, combine/prepare/train
 │   └── ml_data/            # labelled training data (gitignored - contains webtoon text)
+├── scripts/                # build_ambience_library.py (one-off, paid)
 ├── utilities/              # download_episode.py (panel downloader), start_ml_collection.py
 └── tests/
 models/                     # trained classifier + metadata

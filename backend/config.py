@@ -97,6 +97,10 @@ class Settings(BaseSettings):
         default=8, ge=0,
         description="Max new sound clips generated per request (cache misses only). 0 = cache only"
     )
+    SFX_MAX_PROMPT_SFX_PER_CHAPTER: int = Field(
+        default=6, ge=0, le=20,
+        description="Max LLM-described (non-lexicon) sound effects per chapter; extras are dropped"
+    )
     SFX_MAX_CLIPS_PER_CHAPTER: int = Field(
         default=40, ge=0,
         description="Max sound effects mixed into one chapter"
@@ -105,7 +109,64 @@ class Settings(BaseSettings):
         default=1.0, ge=0.5, le=5.0,
         description="Length of each generated sound effect"
     )
-    
+
+    SFX_HIT_SPACING_MS: int = Field(
+        default=300, ge=100, le=2000,
+        description="Gap between repeated hits of the same sound effect (onset to onset)"
+    )
+    SFX_OVERLAP_MIN_GAP_MS: int = Field(
+        default=400, ge=0, le=3000,
+        description="Minimum gap between onsets of different sound effects on the same line"
+    )
+
+    # Background ambience beds (pre-built local library; off by default)
+    AMBIENCE_ENABLED: bool = Field(
+        default=False,
+        description="Mix quiet looping ambience beds (rain, night...) under the narration"
+    )
+    AMBIENCE_LIBRARY_DIR: str = Field(
+        default=".cache/ambience",
+        description="Directory with pre-built ambience beds (see backend/scripts/build_ambience_library.py)"
+    )
+    AMBIENCE_OFFSET_DB: float = Field(
+        default=-22.0, ge=-40.0, le=-10.0,
+        description="Ambience level relative to the narration"
+    )
+    AMBIENCE_DUCK_DB: float = Field(
+        default=4.0, ge=0.0, le=12.0,
+        description="Extra ambience reduction while a line is being spoken"
+    )
+
+    # LLM orchestration (dialogue checker + background routing; off by default)
+    LLM_ROUTING_ENABLED: bool = Field(
+        default=False,
+        description="Let an LLM double-check uncertain dialogue/background decisions"
+    )
+    ANTHROPIC_API_KEY: SecretStr = Field(
+        default=SecretStr(""),
+        description="Anthropic API key (masked in logs and errors)"
+    )
+    LLM_MODEL: str = Field(
+        default="claude-haiku-5-5",
+        description="Anthropic model used for routing calls"
+    )
+    LLM_TIMEOUT_SECONDS: float = Field(
+        default=8.0, gt=0, le=60,
+        description="Timeout for each LLM call (failure falls back to the classifier)"
+    )
+    LLM_MAX_CALLS_PER_REQUEST: int = Field(
+        default=10, ge=0, le=50,
+        description="Max LLM calls per chapter request (cost cap)"
+    )
+    LLM_MAX_ITEMS_PER_CALL: int = Field(
+        default=40, ge=1, le=200,
+        description="Max text items sent in one LLM call"
+    )
+    LLM_MAX_PARALLEL_CALLS: int = Field(
+        default=6, ge=1, le=10,
+        description="Max LLM calls run concurrently within one request"
+    )
+
     # Audio Processing
     AUDIO_PAUSE_DURATION_MS: int = Field(
         default=700,

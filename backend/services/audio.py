@@ -9,7 +9,7 @@ import logging
 import io
 import os
 from concurrent.futures import ThreadPoolExecutor
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 from pydub import AudioSegment
 
 from backend.config import settings
@@ -30,8 +30,16 @@ SFX_OFFSET_DB = {"soft": -14, "normal": -8, "loud": -3}
 SFX_PEAK_CEILING_DBFS = -1.0
 DEFAULT_SPEECH_DBFS = -20.0
 OVERLAY_LEAD_MS = 200  # overlay starts this long before its line
-OVERLAY_SPACING_MS = 250  # extra overlays on the same line
 OVERLAY_FADE_MS = 100  # fade-out when cut at the window end
+
+# Ambience beds: level relative to the speech reference, dipped under speech
+AMBIENCE_OFFSET_DB = -22
+AMBIENCE_DUCK_DB = 4
+AMBIENCE_MIN_BED_MS = 3000  # shorter beds loop too often to sound natural
+AMBIENCE_LOOP_CROSSFADE_MS = 1500
+AMBIENCE_FADE_MS = 2000  # scene fade in/out (clamped to a third of the scene)
+AMBIENCE_DUCK_RAMP_MS = 150
+AMBIENCE_RAMP_STEP_MS = 10
 
 
 class AudioStitchingTimeoutError(Exception):
@@ -64,7 +72,8 @@ class AudioStitcher:
     def stitch_audio_clips(
         self,
         tts_results: List[TTSResult],
-        output_format: str = "mp3"
+        output_format: str = "mp3",
+        ambience: Optional[Sequence[Tuple[int, int, AudioSegment]]] = None,
     ) -> bytes:
         """
         Stitch multiple TTS results into a single audio file.
@@ -83,13 +92,16 @@ class AudioStitcher:
         Raises:
             ValueError: If tts_results is empty or invalid
         """
-        output_bytes, _ = self.stitch_audio_clips_with_duration(tts_results, output_format)
+        output_bytes, _ = self.stitch_audio_clips_with_duration(
+            tts_results, output_format, ambience=ambience
+        )
         return output_bytes
 
     def stitch_audio_clips_with_duration(
         self,
         tts_results: List[TTSResult],
-        output_format: str = "mp3"
+        output_format: str = "mp3",
+        ambience: Optional[Sequence[Tuple[int, int, AudioSegment]]] = None,
     ) -> Tuple[bytes, int]:
         """
         Stitch TTS clips into one MP3 and return it with its duration.
@@ -101,6 +113,9 @@ class AudioStitcher:
         Args:
             tts_results: List of TTSResult objects
             output_format: Output format ('mp3' only supported currently)
+            ambience: Optional (first_reading_order, last_reading_order, bed)
+                per scene (inclusive); beds are looped, leveled, ducked under
+                speech and mixed in without changing the total duration
 
         Returns:
             (stitched audio bytes, duration in milliseconds including pauses)
@@ -138,13 +153,13 @@ class AudioStitcher:
             return decode_clip(result.audio_bytes, f"clip {idx + 1}", getattr(result, "optional", False))
 
         def decode_overlay(job):
-            idx, data, intensity = job
-            return idx, decode_clip(data, f"overlay for clip {idx + 1}", True), intensity
+            idx, data, intensity, placement, hits = job
+            return idx, decode_clip(data, f"overlay for clip {idx + 1}", True), intensity, placement, hits
 
         overlay_jobs = [
-            (idx, data, intensity)
+            (idx, o[0], o[1], getattr(o, "placement", None), getattr(o, "hits", 1))
             for idx, result in enumerate(sorted_results)
-            for data, intensity in (getattr(result, "overlays", ()) or ())
+            for o in (getattr(result, "overlays", ()) or ())
         ]
 
         # map() keeps input order; the first decode error propagates
@@ -173,10 +188,10 @@ class AudioStitcher:
         silence = normalize(AudioSegment.silent(duration=self.pause_duration_ms, frame_rate=frame_rate))
 
         has_sfx = any(sorted_results[idx].optional for idx, _ in kept) or any(
-            seg is not None for _, seg, _ in overlay_decoded
+            o[1] is not None for o in overlay_decoded
         )
         speech_ref = DEFAULT_SPEECH_DBFS
-        if has_sfx:
+        if has_sfx or ambience:
             speech_ref = self._speech_reference_dbfs(
                 [seg for idx, seg in kept if not sorted_results[idx].optional]
             )
@@ -208,9 +223,9 @@ class AudioStitcher:
         data = b"".join(parts)
 
         overlays_by_idx = {}
-        for idx, seg, intensity in overlay_decoded:
+        for idx, seg, intensity, placement, hits in overlay_decoded:
             if seg is not None:
-                overlays_by_idx.setdefault(idx, []).append((seg, intensity))
+                overlays_by_idx.setdefault(idx, []).append((seg, intensity, placement, hits))
 
         if overlays_by_idx:
             buf = bytearray(data)
@@ -230,22 +245,49 @@ class AudioStitcher:
                     sample_width=sample_width, frame_rate=frame_rate, channels=channels,
                 )
                 pre_ms = self.pause_duration_ms if pos > 0 else 0
-                for n, (seg, intensity) in enumerate(items):
+                line_ms = len(window) - pre_ms - (self.pause_duration_ms if pos < last_pos else 0)
+                gap_ms = int(settings.SFX_OVERLAP_MIN_GAP_MS)
+                hit_ms = int(settings.SFX_HIT_SPACING_MS)
+                prev_onset = None
+                for seg, intensity, placement, hits in items:
                     shaped = leveled(normalize(seg), intensity)
                     if shaped is None:
                         continue
-                    at = max(0, pre_ms - OVERLAY_LEAD_MS) + n * OVERLAY_SPACING_MS
-                    room = len(window) - at
-                    if room <= 0:
-                        continue
-                    if len(shaped) > room:
-                        shaped = shaped[:room].fade_out(min(OVERLAY_FADE_MS, room))
-                    window = window.overlay(shaped, position=at)
+                    hits = max(1, int(hits or 1))
+                    span = len(shaped) + (hits - 1) * hit_ms
+                    # onset relative to the line start (negative = inside the preceding pause)
+                    if placement == "before":
+                        rel = -min(span, pre_ms)
+                    elif placement == "under":
+                        rel = int(line_ms * 0.3)
+                    elif placement == "after":
+                        rel = line_ms
+                    else:
+                        rel = -min(pre_ms, OVERLAY_LEAD_MS)
+                    at = pre_ms + rel
+                    if prev_onset is not None:
+                        at = max(at, prev_onset + gap_ms)
+                    for k in range(hits):
+                        onset = at + k * hit_ms
+                        room = len(window) - onset
+                        if room <= 0:
+                            break
+                        piece = shaped
+                        if len(piece) > room:
+                            piece = piece[:room].fade_out(min(OVERLAY_FADE_MS, room))
+                        window = window.overlay(piece, position=onset)
+                        prev_onset = onset
                 mixed = window.raw_data
                 mixed = mixed[: win_end - win_start]
                 mixed = mixed[: len(mixed) - len(mixed) % frame_bytes]
                 buf[win_start:win_start + len(mixed)] = mixed
             data = bytes(buf)
+
+        if ambience:
+            data = self._mix_ambience(
+                data, ambience, kept, sorted_results, part_bounds, len(silence.raw_data),
+                normalize, speech_ref, frame_rate, channels, sample_width,
+            )
 
         combined_audio = AudioSegment(
             data=data,
@@ -264,6 +306,104 @@ class AudioStitcher:
 
         return output_bytes, duration_ms
     
+    @staticmethod
+    def _mix_ambience(
+        data, ambience, kept, sorted_results, part_bounds, pause_bytes,
+        normalize, speech_ref, frame_rate, channels, sample_width,
+    ) -> bytes:
+        """Mix one ducked, looped bed per scene into the joined PCM data (same length)."""
+        frame_bytes = sample_width * channels
+        buf = bytearray(data)
+        last_pos = len(kept) - 1
+
+        def ms_of(nbytes: int) -> int:
+            return int(round(nbytes / frame_bytes / frame_rate * 1000))
+
+        duck_db = float(settings.AMBIENCE_DUCK_DB)
+        for first_order, last_order, bed in ambience:
+            try:
+                positions = [
+                    pos for pos, (idx, _) in enumerate(kept)
+                    if first_order <= sorted_results[idx].reading_order <= last_order
+                ]
+                if not positions or bed is None:
+                    continue
+                p0, p1 = positions[0], positions[-1]
+                span_start = part_bounds[p0][0] - (pause_bytes if p0 > 0 else 0)
+                span_end = part_bounds[p1][1] + (pause_bytes if p1 < last_pos else 0)
+                span_ms = ms_of(span_end - span_start)
+                if span_ms <= 0 or len(bed) < AMBIENCE_MIN_BED_MS:
+                    continue
+
+                src = normalize(bed)
+                peak = src.max_dBFS
+                if src.dBFS == float("-inf") or peak == float("-inf"):
+                    continue
+                gain = speech_ref + float(settings.AMBIENCE_OFFSET_DB) - src.dBFS
+                src = src.apply_gain(min(gain, SFX_PEAK_CEILING_DBFS - peak))
+
+                # One seamless loop unit (tail crossfaded into head), repeated in a single join
+                crossfade = min(AMBIENCE_LOOP_CROSSFADE_MS, len(src) // 2)
+                if crossfade > 0:
+                    blend = src[-crossfade:].append(src[:crossfade], crossfade=crossfade)
+                    unit = blend + src[crossfade:len(src) - crossfade]
+                else:
+                    unit = src
+                repeats = -(-span_ms // len(unit))
+                looped = unit._spawn(unit._data * repeats)[:span_ms]
+
+                fade = min(AMBIENCE_FADE_MS, span_ms // 3)
+                if fade > 0:
+                    looped = looped.fade_in(fade).fade_out(fade)
+
+                # Gain pieces (start_ms, end_ms, dB): speech + short stepped ramps
+                pieces = []
+                steps = max(1, AMBIENCE_DUCK_RAMP_MS // AMBIENCE_RAMP_STEP_MS)
+                for pos in positions:
+                    s = ms_of(part_bounds[pos][0] - span_start)
+                    e = ms_of(part_bounds[pos][1] - span_start)
+                    for n in range(steps):
+                        frac = (n + 1) / (steps + 1)
+                        a = s - (steps - n) * AMBIENCE_RAMP_STEP_MS
+                        pieces.append((a, a + AMBIENCE_RAMP_STEP_MS, -duck_db * frac))
+                        b = e + n * AMBIENCE_RAMP_STEP_MS
+                        pieces.append((b, b + AMBIENCE_RAMP_STEP_MS, -duck_db * (1 - frac)))
+                    pieces.append((s, e, -duck_db))
+                pieces.sort(key=lambda p: (p[0], p[2]))
+
+                chunks = []
+                cursor = 0
+                for a, b, db in pieces:
+                    a = max(a, cursor)
+                    b = min(b, span_ms)
+                    if b <= a:
+                        continue
+                    if a > cursor:
+                        chunks.append(looped[cursor:a].raw_data)
+                    chunks.append(looped[a:b].apply_gain(db).raw_data)
+                    cursor = b
+                if cursor < span_ms:
+                    chunks.append(looped[cursor:].raw_data)
+
+                ducked = b"".join(chunks)
+                span_len = span_end - span_start
+                ducked = ducked[:span_len]
+                ducked = ducked[: len(ducked) - len(ducked) % frame_bytes]
+                window = AudioSegment(
+                    data=bytes(buf[span_start:span_end]),
+                    sample_width=sample_width, frame_rate=frame_rate, channels=channels,
+                )
+                bed_seg = AudioSegment(
+                    data=ducked, sample_width=sample_width,
+                    frame_rate=frame_rate, channels=channels,
+                )
+                mixed = window.overlay(bed_seg).raw_data[:span_len]
+                mixed = mixed[: len(mixed) - len(mixed) % frame_bytes]
+                buf[span_start:span_start + len(mixed)] = mixed
+            except Exception as e:
+                logger.warning(f"Skipping ambience for scene: {type(e).__name__}")
+        return bytes(buf)
+
     @staticmethod
     def _speech_reference_dbfs(segments: List[AudioSegment]) -> float:
         """Length-weighted mean dBFS of the speech clips (fallback if none/silent)."""

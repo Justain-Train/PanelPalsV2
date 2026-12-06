@@ -125,8 +125,8 @@ def test_multiple_overlays_spaced():
     res = [_res(0, _speech(lead_silence=900), [(burst, "loud"), (burst, "loud")]), _res(1, _speech())]
     out, _ = _stitch(res)
     assert _region(out, 20, 90).dBFS > -45        # first at 0
-    assert _region(out, 150, 230).dBFS < -55      # gap
-    assert _region(out, 270, 340).dBFS > -45      # second at +250 ms
+    assert _region(out, 150, 380).dBFS < -55      # gap
+    assert _region(out, 420, 490).dBFS > -45      # second at +400 ms (SFX_OVERLAP_MIN_GAP_MS)
 
 
 def test_overlay_longer_than_window_truncated():

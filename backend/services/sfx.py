@@ -6,6 +6,7 @@ SFX words (BANG, KNOCK, THUD...) and turns them into SfxCue objects. Emotion
 sounds (SOB, SIGH, HAHA...) are handled by audio_tags and are never SFX.
 """
 
+import hashlib
 import io
 import logging
 import os
@@ -39,6 +40,8 @@ INTENSITY_NORMAL = "normal"
 INTENSITY_LOUD = "loud"
 
 MAX_SFX_TOKENS = 6
+MAX_PROMPT_CACHE_FILES = 500  # cap on cached p_<hash>_<n>.mp3 prompt clips
+_PROMPT_CACHE_FILE = re.compile(r"^p_[0-9a-f]{16}_\d+\.mp3$")
 
 # Decode limit = configured length x this + 1s, so a hostile/poisoned clip can't blow up memory
 DECODE_LENGTH_FACTOR = 2
@@ -134,6 +137,14 @@ SFX_LEXICON: List[Tuple[re.Pattern, str, List[str]]] = [
     _entry("DRIP", "DRIP", ["a water drip", "a single water drop"]),
     _entry("GLURGH", "GLURGH", ["a wet gurgling gulp", "a thick liquid gurgle"]),
     _entry("GLUG", "GLUG", ["a liquid glug", "water being gulped"]),
+    # Nature / sleep / eating
+    _entry("CHIRP", "CHIRP", ["birds chirping", "small birds chirping in the morning"]),
+    (re.compile(r"SNOOZE|SNORE|Z{2,}"), "SNORE", ["soft snoring", "a person sleeping and softly snoring"]),
+    _entry("CHEW", "CHEW", ["a person chewing food", "soft chewing sounds"]),
+    _entry("MUNCH", "CHEW", ["a person chewing food", "soft chewing sounds"]),
+    _entry("CHOMP", "CHEW", ["a person chewing food", "soft chewing sounds"]),
+    _entry("NOM", "CHEW", ["a person chewing food", "soft chewing sounds"]),
+    _entry("CRUNCH", "CRUNCH", ["a crunchy bite", "crunching food"]),
 ]
 
 # Silent action/expression descriptors that appear as background text. They
@@ -176,6 +187,58 @@ class SfxCue:
     intensity: str
     panel_id: Any
     bbox: Any
+    prompt: Optional[str] = None  # sanitized free-text prompt (LLM / vocal cues); None = lexicon word
+    hits: int = 1  # repeats of the same sound in a row (1-3)
+    placement: Optional[str] = None  # "before" | "under" | "after" relative to the line; None = legacy (line start)
+
+    def __post_init__(self) -> None:
+        if self.prompt is not None:
+            self.prompt = sanitize_prompt(self.prompt)
+
+    @property
+    def key(self) -> str:
+        """Cache key: the lexicon word, or p_<hash> for prompt cues."""
+        return prompt_key(self.prompt) if self.prompt else self.word
+
+
+MAX_HITS = 3
+MAX_PROMPT_CHARS = 120
+_PROMPT_DISALLOWED = re.compile(r"[^a-z0-9 ,'\-]")
+
+
+def sanitize_prompt(text: Any) -> Optional[str]:
+    """Lowercase, keep [a-z0-9 ,'-], collapse spaces, max 120 chars; None if nothing is left."""
+    if not isinstance(text, str):
+        return None
+    cleaned = _PROMPT_DISALLOWED.sub(" ", text.lower())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()[:MAX_PROMPT_CHARS].strip()
+    return cleaned or None
+
+
+def prompt_key(prompt: str) -> str:
+    return "p_" + hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16]
+
+
+# Vocal sounds with no dialogue to tag become SFX (SNORE is a lexicon word)
+VOCAL_SFX_PROMPTS = {
+    "SIGH": "soft human sigh", "SIGHS": "soft human sigh",
+    "YAWN": "a person yawning", "YAWNS": "a person yawning",
+}
+
+
+def vocal_sfx_cues(boxes: Sequence, panel_id: Any) -> List[SfxCue]:
+    """Boxes made only of SIGH/YAWN words → prompt cues (caller passes only boxes left unattached)."""
+    cues: List[SfxCue] = []
+    for box in boxes:
+        words = [w.upper() for w in re.findall(r"[A-Za-z]+", getattr(box, "text", "") or "")]
+        if not words or len(words) > MAX_SFX_TOKENS or any(w not in VOCAL_SFX_PROMPTS for w in words):
+            continue
+        prompt = sanitize_prompt(VOCAL_SFX_PROMPTS[words[0]])
+        word = "SIGH" if words[0].startswith("SIGH") else "YAWN"
+        cues.append(SfxCue(word=word, intensity=INTENSITY_SOFT, panel_id=panel_id,
+                           bbox=getattr(box, "bounding_box", None), prompt=prompt))
+        logger.info(f"💨 Unattached vocal SFX '{word}' in panel {panel_id}")
+    return cues
 
 
 def _is_stretched(word: str) -> bool:
@@ -237,12 +300,14 @@ def detect_sfx(background_boxes: Sequence, panel_id: Any, image_area: Optional[f
         intensity = _intensity(text, words, bbox, image_area)
 
         for name in dict.fromkeys(canon):
+            count = canon.count(name)
             merged = False
             for cue in cues:
                 if cue.word != name or cue.bbox is None or bbox is None:
                     continue
                 dist = ((cue.bbox.center_x - bbox.center_x) ** 2 + (cue.bbox.center_y - bbox.center_y) ** 2) ** 0.5
                 if dist <= MERGE_DISTANCE:
+                    cue.hits = min(cue.hits + count, MAX_HITS)
                     if _RANK[intensity] > _RANK[cue.intensity]:
                         cue.intensity = intensity
                     if _area(bbox) > _area(cue.bbox):
@@ -250,7 +315,8 @@ def detect_sfx(background_boxes: Sequence, panel_id: Any, image_area: Optional[f
                     merged = True
                     break
             if not merged:
-                cues.append(SfxCue(word=name, intensity=intensity, panel_id=panel_id, bbox=bbox))
+                cues.append(SfxCue(word=name, intensity=intensity, panel_id=panel_id, bbox=bbox,
+                                   hits=min(count, MAX_HITS)))
                 logger.info(f"💥 SFX '{name}' ({intensity}) in panel {panel_id}")
 
     return cues
@@ -363,7 +429,7 @@ def strip_dialogue_sfx(bubbles: List, panel_id: Any) -> List[SfxCue]:
 # ---------------------------------------------------------------------------
 
 ELEVENLABS_SFX_URL = "https://api.elevenlabs.io/v1/sound-generation?output_format=mp3_44100_128"
-WORD_PATTERN = re.compile(r"^[A-Z]{1,20}$")
+WORD_PATTERN = re.compile(r"^(?:[A-Z]{1,20}|p_[0-9a-f]{16})$")
 
 SILENCE_DBFS = -60.0  # clips quieter than this are treated as failed generations
 LOUD_LENGTH_FACTOR = 1.3
@@ -398,7 +464,7 @@ class SoundEffectService:
         try:
             if not self.api_key:
                 return
-            words = {c.word for c in cues if isinstance(c.word, str) and WORD_PATTERN.match(c.word)}
+            words = {c.key for c in cues if isinstance(c.key, str) and WORD_PATTERN.match(c.key)}
             needs = {w for w in words if not any(self._path(w, n).is_file() for n in range(settings.SFX_VARIANTS_PER_WORD))}
             with self._budget_lock:
                 self._needs_first = needs
@@ -415,10 +481,11 @@ class SoundEffectService:
     def get_clip(self, cue: SfxCue) -> Optional[AudioSegment]:
         """Return a ready-to-mix clip for the cue (jitter and loud tail applied; level is set by the stitcher), or None."""
         try:
-            base, variant = self._pick_base(cue.word)
+            key = cue.key
+            base, variant = self._pick_base(key, cue.prompt)
             if base is None:
                 return None
-            self.last_variant[cue.word] = variant
+            self.last_variant[key] = variant
             return self._shape(base, cue.intensity)
         except Exception as e:
             logger.warning(f"SFX clip for {getattr(cue, 'word', '?')!r} unavailable: {type(e).__name__}")
@@ -445,17 +512,17 @@ class SoundEffectService:
             logger.warning(f"Ignoring unreadable cached SFX {path.name}: {type(e).__name__}")
             return None
 
-    def _pick_base(self, word: str) -> Tuple[Optional[AudioSegment], int]:
+    def _pick_base(self, word: str, prompt: Optional[str] = None) -> Tuple[Optional[AudioSegment], int]:
         if not isinstance(word, str) or not WORD_PATTERN.match(word):
             return None, -1
         with self._word_lock(word):  # same word never generates concurrently; other words run in parallel
-            base, n = self._pick_base_locked(word)
+            base, n = self._pick_base_locked(word, prompt)
         if base is not None or word in self._needs_first:
             with self._budget_lock:
                 self._needs_first.discard(word)
         return base, n
 
-    def _pick_base_locked(self, word: str) -> Tuple[Optional[AudioSegment], int]:
+    def _pick_base_locked(self, word: str, prompt: Optional[str] = None) -> Tuple[Optional[AudioSegment], int]:
         variants = settings.SFX_VARIANTS_PER_WORD
         last = self.last_variant.get(word)
         loaded: Dict[int, AudioSegment] = {}
@@ -482,7 +549,7 @@ class SoundEffectService:
                     logger.warning(f"SFX budget exhausted ({self.generations_used}/{cap}); no clip for {word}")
         if reserved:
             n = missing[0]
-            clip = self._generate(word, n)
+            clip = self._generate(word, n, prompt)
             if clip is not None:
                 return clip, n
         if candidates:
@@ -493,11 +560,14 @@ class SoundEffectService:
             return loaded[n], n
         return None, -1
 
-    def _generate(self, word: str, n: int) -> Optional[AudioSegment]:
-        prompts = sfx_prompts(word)
-        if not prompts:
-            return None
-        prompt = prompts[n % len(prompts)]
+    def _generate(self, word: str, n: int, free_prompt: Optional[str] = None) -> Optional[AudioSegment]:
+        if free_prompt:
+            prompt = free_prompt
+        else:
+            prompts = sfx_prompts(word)
+            if not prompts:
+                return None
+            prompt = prompts[n % len(prompts)]
         max_retries = max(0, settings.TTS_MAX_RETRIES)
         audio = None
         for attempt in range(max_retries + 1):
@@ -522,7 +592,31 @@ class SoundEffectService:
             logger.warning(f"SFX {word} response was silent; not cached")
             return None
         self._write_atomic(self._path(word, n), audio)
+        if word.startswith("p_"):
+            self._prune_prompt_cache()
         return clip
+
+    def _prune_prompt_cache(self) -> None:
+        """Best effort: keep only the newest MAX_PROMPT_CACHE_FILES prompt clips (never lexicon files)."""
+        try:
+            entries = []
+            for f in Path(settings.SFX_CACHE_DIR).iterdir():
+                if _PROMPT_CACHE_FILE.match(f.name):
+                    try:
+                        entries.append((f.stat().st_mtime, f))
+                    except OSError:
+                        pass
+            excess = len(entries) - MAX_PROMPT_CACHE_FILES
+            if excess <= 0:
+                return
+            entries.sort(key=lambda e: e[0])
+            for _, f in entries[:excess]:
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
     def _request(self, prompt: str) -> bytes:
         with requests.post(

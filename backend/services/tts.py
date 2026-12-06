@@ -10,6 +10,7 @@ import asyncio
 import json
 import random
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional, Tuple
 from dataclasses import dataclass
@@ -24,6 +25,12 @@ logger = logging.getLogger(__name__)
 
 # Base delay for exponential backoff between retries (1s, 2s, 4s, ... plus jitter)
 RETRY_BASE_DELAY_SECONDS = 1.0
+# Concurrency-limit errors are retried on their own schedule (not TTS_MAX_RETRIES)
+CONCURRENCY_MAX_EXTRA_RETRIES = 8
+CONCURRENCY_BASE_DELAY_SECONDS = 2.0
+CONCURRENCY_MAX_DELAY_SECONDS = 20.0
+# Past this many seconds from batch start, concurrency errors stop being retried
+CONCURRENCY_RETRY_WINDOW_SECONDS = 90.0
 
 ELEVENLABS_TTS_URL = "https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=mp3_44100_128"
 VOICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9]{1,64}$")
@@ -129,6 +136,19 @@ def _is_retryable(error: Exception) -> bool:
                               json.JSONDecodeError))
 
 
+class Overlay(tuple):
+    """(mp3_bytes, intensity) pair that also carries placement and hits.
+
+    Still unpacks as a 2-tuple, so plain (data, intensity) overlays stay valid.
+    """
+
+    def __new__(cls, data: bytes, intensity: str = "normal", placement: Optional[str] = None, hits: int = 1):
+        self = super().__new__(cls, (data, intensity))
+        self.placement = placement
+        self.hits = hits
+        return self
+
+
 @dataclass
 class TTSResult:
     """
@@ -141,7 +161,7 @@ class TTSResult:
     reading_order: int
     voice_id: str
     optional: bool = False  # e.g. sound effects: skipped, not fatal, if they can't be decoded
-    overlays: tuple = ()  # (mp3_bytes, intensity) pairs mixed under this line by the stitcher
+    overlays: tuple = ()  # Overlay / (mp3_bytes, intensity) entries mixed around this line by the stitcher
     intensity: str = "normal"  # loudness tier for standalone optional (SFX) clips
     
     def __post_init__(self):
@@ -280,7 +300,9 @@ class ElevenLabsTTSService:
     async def generate_speech_batch(
         self,
         texts: List[str],
-        voice_id: Optional[str] = None
+        voice_id: Optional[str] = None,
+        max_parallel: Optional[int] = None,
+        limiter: Optional[asyncio.Semaphore] = None
     ) -> List[TTSResult]:
         """
         Generate speech for multiple texts in parallel.
@@ -291,6 +313,8 @@ class ElevenLabsTTSService:
         Args:
             texts: List of text strings to convert (in reading order)
             voice_id: Voice ID (defaults to instance voice_id)
+            max_parallel: Parallel request limit (defaults to the setting)
+            limiter: Shared semaphore replacing the internal one
 
         Returns:
             List of TTSResult objects in reading order (failed clips omitted;
@@ -299,13 +323,15 @@ class ElevenLabsTTSService:
         Raises:
             ValueError: If TTS not configured
         """
-        results, _ = await self.generate_speech_batch_detailed(texts, voice_id)
+        results, _ = await self.generate_speech_batch_detailed(texts, voice_id, max_parallel, limiter)
         return results
 
     async def generate_speech_batch_detailed(
         self,
         texts: List[str],
-        voice_id: Optional[str] = None
+        voice_id: Optional[str] = None,
+        max_parallel: Optional[int] = None,
+        limiter: Optional[asyncio.Semaphore] = None
     ) -> Tuple[List[TTSResult], List[int]]:
         """
         Generate speech for multiple texts in parallel, with retries.
@@ -318,6 +344,9 @@ class ElevenLabsTTSService:
         Args:
             texts: List of text strings to convert (in reading order)
             voice_id: Voice ID (defaults to instance voice_id)
+            max_parallel: Parallel request limit (defaults to the setting)
+            limiter: Shared semaphore; when given it replaces the internal
+                one and max_parallel only sizes the thread pool
 
         Returns:
             (results in reading order, 1-based reading orders that still
@@ -332,28 +361,48 @@ class ElevenLabsTTSService:
         if not texts:
             return [], []
 
-        max_parallel = max(1, settings.ELEVENLABS_MAX_PARALLEL_REQUESTS)
+        max_parallel = max(1, settings.ELEVENLABS_MAX_PARALLEL_REQUESTS if max_parallel is None else max_parallel)
         max_retries = max(0, settings.TTS_MAX_RETRIES)
         logger.info(
             f"Generating speech for {len(texts)} text bubbles, "
             f"{max_parallel} in parallel, up to {max_retries} retries each"
         )
 
-        semaphore = asyncio.Semaphore(max_parallel)
+        semaphore = limiter if limiter is not None else asyncio.Semaphore(max_parallel)
+        concurrency_deadline = time.monotonic() + CONCURRENCY_RETRY_WINDOW_SECONDS
 
         async def generate_with_retries(text: str, order: int, executor) -> TTSResult:
-            for attempt in range(max_retries + 1):
+            attempt = 0
+            concurrency_attempt = 0
+            while True:
                 async with semaphore:
                     try:
                         return await self.generate_speech_async(text, voice_id, order, executor)
                     except Exception as e:
-                        if attempt == max_retries or not _is_retryable(e):
+                        if not _is_retryable(e):
                             raise
+                        if "concurrent" in str(e).lower():
+                            if (
+                                concurrency_attempt >= CONCURRENCY_MAX_EXTRA_RETRIES
+                                or time.monotonic() >= concurrency_deadline
+                            ):
+                                raise
+                            delay = min(
+                                CONCURRENCY_BASE_DELAY_SECONDS * (2 ** concurrency_attempt),
+                                CONCURRENCY_MAX_DELAY_SECONDS,
+                            ) + random.random()
+                            concurrency_attempt += 1
+                            n = concurrency_attempt
+                        else:
+                            if attempt >= max_retries:
+                                raise
+                            delay = RETRY_BASE_DELAY_SECONDS * (2 ** attempt) * (1 + random.random() * 0.5)
+                            attempt += 1
+                            n = attempt
                         error = e
                 # Back off outside the semaphore so other lines keep using the slot
-                delay = RETRY_BASE_DELAY_SECONDS * (2 ** attempt) * (1 + random.random() * 0.5)
                 logger.warning(
-                    f"Text {order} attempt {attempt + 1} failed ({error}); retrying in {delay:.1f}s"
+                    f"Text {order} attempt {n} failed ({error}); retrying in {delay:.1f}s"
                 )
                 await asyncio.sleep(delay)
 

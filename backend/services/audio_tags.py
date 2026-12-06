@@ -127,7 +127,8 @@ def _distance(a, b) -> float:
     return math.hypot(a.center_x - b.center_x, a.center_y - b.center_y)
 
 
-def tag_panel(kept: List, removed: List, max_distance: float = MAX_NEIGHBOUR_DISTANCE) -> int:
+def tag_panel(kept: List, removed: List, max_distance: float = MAX_NEIGHBOUR_DISTANCE,
+              unattached: Optional[List] = None) -> int:
     """
     Add audio tags to a panel's dialogue bubbles (mutates them in place).
 
@@ -137,6 +138,8 @@ def tag_panel(kept: List, removed: List, max_distance: float = MAX_NEIGHBOUR_DIS
         removed: Bubbles classified as background in the same panel
         max_distance: Max centre distance for a background sound word to
             attach to a dialogue bubble
+        unattached: If given, background boxes whose sound word found no
+            dialogue bubble within range are appended to it
 
     Returns:
         Number of tags added
@@ -154,12 +157,18 @@ def tag_panel(kept: List, removed: List, max_distance: float = MAX_NEIGHBOUR_DIS
 
     for sfx in removed:
         tags = bubble_cue_tags(sfx.text)
-        if not tags or not kept:
+        if not tags:
+            continue
+        if not kept:
+            if unattached is not None:
+                unattached.append(sfx)
             continue
         nearest = min(kept, key=lambda b: _distance(b.bounding_box, sfx.bounding_box))
         distance = _distance(nearest.bounding_box, sfx.bounding_box)
         if distance > max_distance:
             logger.info(f"🎭 '{sfx.text}' {tags} too far from dialogue ({distance:.0f}px), skipped")
+            if unattached is not None:
+                unattached.append(sfx)
             continue
         before = len(nearest.audio_tags)
         nearest.audio_tags = merge_tags(nearest.audio_tags, tags)

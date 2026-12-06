@@ -250,7 +250,8 @@ def router_env():
     ocr = [[OCRResult(text="x", bounding_box=_bb(10), confidence=0.9)]]
     captured = {}
 
-    async def tts(texts, voice_id=None):
+    async def tts(texts, voice_id=None, **kwargs):
+        captured["tts_kwargs"] = kwargs
         return [TTSResult(text=t, audio_bytes=b"S", reading_order=i + 1, voice_id="v")
                 for i, t in enumerate(texts)]
 
@@ -271,6 +272,7 @@ def router_env():
         settings.DEBUG = False
         _apply_real_limits(settings)
         settings.SFX_ENABLED = False
+        settings.ELEVENLABS_MAX_PARALLEL_REQUESTS = 10
         settings.SFX_MAX_CLIPS_PER_CHAPTER = 10
         get_ocr.return_value.detect_text_batch = Mock(return_value=ocr)
         get_grouper.return_value.group_into_bubbles.return_value = _bubbles()
@@ -296,6 +298,17 @@ class TestRouterSfx:
         results = router_env.captured["results"]
         assert [r.text for r in results] == ["Hello there", "Good bye"]
         assert not any(r.optional for r in results)
+
+    @pytest.mark.parametrize("sfx_enabled", [False, True])
+    @pytest.mark.parametrize("setting, expected", [(10, 10), (3, 3), (0, 1)])
+    def test_tts_gets_shared_limiter_sized_to_setting(self, router_env, sfx_enabled, setting, expected):
+        router_env.settings.SFX_ENABLED = sfx_enabled
+        router_env.settings.ELEVENLABS_MAX_PARALLEL_REQUESTS = setting
+        assert _post().status_code == 200
+        kwargs = router_env.captured["tts_kwargs"]
+        assert "max_parallel" not in kwargs
+        assert isinstance(kwargs["limiter"], asyncio.Semaphore)
+        assert kwargs["limiter"]._value == expected
 
     def test_enabled_places_clip_between_neighbours(self, router_env):
         router_env.settings.SFX_ENABLED = True
@@ -355,11 +368,11 @@ class TestRouterSfx:
         router_env.settings.SFX_ENABLED = True
         state = {}
 
-        async def no_audio(texts, voice_id=None):
+        async def no_audio(texts, voice_id=None, **kwargs):
             await asyncio.sleep(0)
             return []
 
-        async def slow_fetch(service, cues):
+        async def slow_fetch(service, cues, limiter=None):
             state["started"] = True
             try:
                 await asyncio.sleep(30)
@@ -404,3 +417,162 @@ class TestRouterEdgeSfx:
         assert [r.text for r in results] == ["DING HELLO"]
         assert results[0].overlays == ()
         router_env.sfx_cls.assert_not_called()
+
+
+# ------------------------------------------------------------ shared limiter
+
+def _tts_service():
+    from backend.services.tts import ElevenLabsTTSService
+    return ElevenLabsTTSService(api_key="k", voice_id="v")
+
+
+def _track_tts(monkeypatch, state, hold=0.03):
+    import threading, time
+    from backend.services import tts as tts_module
+    lock = threading.Lock()
+
+    def slow_generate(*args, **kwargs):
+        with lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+            state["total_peak"] = max(state["total_peak"], state["active"] + state["sfx_active"])
+        time.sleep(hold)
+        with lock:
+            state["active"] -= 1
+        return b"audio"
+    monkeypatch.setattr(tts_module, "generate", slow_generate)
+    return lock
+
+
+def _new_state():
+    return {"active": 0, "peak": 0, "sfx_active": 0, "total_peak": 0}
+
+
+@pytest.mark.asyncio
+async def test_shared_limiter_tts_uses_freed_slots(monkeypatch):
+    state = _new_state()
+    _track_tts(monkeypatch, state)
+    limiter = asyncio.Semaphore(3)
+    cue = _cue(0, 1)
+    service = SimpleNamespace(get_clip=lambda c: None)
+    assert await _fetch_sfx_clips(service, [cue], limiter) == []  # SFX done instantly
+
+    results = await _tts_service().generate_speech_batch(
+        [f"l{i}" for i in range(9)], limiter=limiter, max_parallel=3
+    )
+    assert len(results) == 9
+    assert state["peak"] == 3
+
+
+@pytest.mark.asyncio
+async def test_shared_limiter_never_exceeds_cap(monkeypatch):
+    import threading, time
+    state = _new_state()
+    lock = _track_tts(monkeypatch, state)
+    limiter = asyncio.Semaphore(3)
+
+    def get_clip(cue):
+        with lock:
+            state["sfx_active"] += 1
+            state["total_peak"] = max(state["total_peak"], state["active"] + state["sfx_active"])
+        time.sleep(0.03)
+        with lock:
+            state["sfx_active"] -= 1
+        return None
+
+    cues = [_cue(i, i + 1) for i in range(6)]
+    sfx = asyncio.create_task(_fetch_sfx_clips(SimpleNamespace(get_clip=get_clip), cues, limiter))
+    results = await _tts_service().generate_speech_batch(
+        [f"l{i}" for i in range(9)], limiter=limiter, max_parallel=3
+    )
+    await sfx
+    assert len(results) == 9
+    assert 0 < state["total_peak"] <= 3
+
+
+@pytest.mark.integration
+class TestRouterLlmPromptSfx:
+    def _run(self, router_env, parts_by_idx, n_sfx):
+        from backend.services import llm_background, llm_dialogue_check
+        words = [f"QZX{chr(65 + i) * 3}" for i in range(n_sfx)]
+        bubbles = [TextBubble(text=w, bounding_box=_bb(10 + 40 * i), reading_order=1 + i, panel_id=0)
+                   for i, w in enumerate(words)]
+        bubbles.append(TextBubble(text="Hello there", bounding_box=_bb(900), reading_order=99, panel_id=0))
+
+        def split(bs, w, h, image=None, return_probs=False):
+            d, bg = [bs[-1]], list(bs[:-1])
+            return (d, bg, [0.1] * len(bg) + [0.9]) if return_probs else (d, bg)
+
+        s = router_env.settings
+        s.LLM_MAX_CALLS_PER_REQUEST = 5
+        s.LLM_MAX_ITEMS_PER_CALL = 0  # no crops
+        s.LLM_TIMEOUT_SECONDS = 5
+        s.SFX_ENABLED = True
+        s.SFX_MAX_PROMPT_SFX_PER_CHAPTER = 6
+        s.AMBIENCE_ENABLED = False
+        sorted_parts = {f"0:{i}": [parts_by_idx(w)] for i, w in enumerate(words)}
+        cls = SimpleNamespace(collect_ml_data=False, ml_data_collector=SimpleNamespace(output_dir="u"),
+                              split_text_bubbles=split)
+        with patch.object(proc, "get_text_grouper") as g, \
+                patch.object(proc, "get_text_box_classifier", new=lambda: cls), \
+                patch.object(proc, "llm_available", return_value=True), \
+                patch.object(llm_dialogue_check, "check_and_clean", return_value=({}, {})), \
+                patch.object(llm_background, "sort_background", return_value=sorted_parts):
+            g.return_value.group_into_bubbles.return_value = bubbles
+            resp = _post()
+        return resp, words
+
+    def test_prompt_cue_sanitized_fetched_and_placed(self, router_env):
+        from backend.services.llm_background import Part
+        resp, words = self._run(
+            router_env,
+            lambda w: Part(text=w, kind="sfx", sound_prompt="Birds chirping!!", intensity="soft",
+                           placement="under"),
+            1)
+        assert resp.status_code == 200
+        get_clip = router_env.sfx_cls.return_value.get_clip
+        cue = get_clip.call_args[0][0]
+        assert cue.prompt == "birds chirping" and cue.key.startswith("p_")
+        results = router_env.captured["results"]
+        ovs = [o for r in results for o in r.overlays]
+        assert len(ovs) == 1 and ovs[0].placement == "under"
+
+    def test_seven_prompt_parts_capped_at_six(self, router_env):
+        from backend.services.llm_background import Part
+        resp, words = self._run(
+            router_env,
+            lambda w: Part(text=w, kind="sfx", sound_prompt=f"sound {w.lower()}", intensity="normal",
+                           placement="after"),
+            7)
+        assert resp.status_code == 200
+        cues = [c.args[0] for c in router_env.sfx_cls.return_value.get_clip.call_args_list]
+        assert len(cues) == 6
+        assert sorted(c.word for c in cues) == sorted(words[:6])  # fetched concurrently: order varies
+
+
+@pytest.mark.asyncio
+async def test_sfx_leaves_a_slot_for_tts(monkeypatch):
+    import time
+    monkeypatch.setattr(proc.settings, "ELEVENLABS_MAX_PARALLEL_REQUESTS", 2)
+    state = _new_state()
+    lock = _track_tts(monkeypatch, state)
+    limiter = asyncio.Semaphore(2)
+    sfx_peak = {"now": 0, "peak": 0}
+
+    def get_clip(cue):
+        with lock:
+            sfx_peak["now"] += 1
+            sfx_peak["peak"] = max(sfx_peak["peak"], sfx_peak["now"])
+        time.sleep(0.05)
+        with lock:
+            sfx_peak["now"] -= 1
+        return None
+
+    cues = [_cue(i, i + 1) for i in range(4)]
+    sfx = asyncio.create_task(_fetch_sfx_clips(SimpleNamespace(get_clip=get_clip), cues, limiter))
+    results = await _tts_service().generate_speech_batch(
+        ["a", "b", "c"], limiter=limiter, max_parallel=2
+    )
+    await sfx
+    assert len(results) == 3
+    assert sfx_peak["peak"] == 1

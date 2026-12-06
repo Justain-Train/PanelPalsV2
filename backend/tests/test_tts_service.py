@@ -466,3 +466,131 @@ async def test_parallelism_reaches_configured_limit(tts_service, fast_retries, m
     assert len(results) == 30
     assert peak[0] == 10
     assert _time.perf_counter() - start < 1.0   # 30 × 0.05s would take 1.5s one at a time
+
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    rec = []
+    async def fake_sleep(d):
+        rec.append(d)
+    monkeypatch.setattr(_tts_module.asyncio, "sleep", fake_sleep)
+    return rec
+
+
+_CONC = lambda: APIError("Too many concurrent requests", "too_many_concurrent_requests")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_concurrency_errors_do_not_consume_max_retries(tts_service, fast_retries, sleeps, monkeypatch):
+    monkeypatch.setattr(_settings, "TTS_MAX_RETRIES", 0)
+    fake, calls = _flaky({"Second": [_CONC(), _CONC(), _CONC()]})
+    monkeypatch.setattr(_tts_module, "generate", fake)
+
+    results, failed = await tts_service.generate_speech_batch_detailed(["First", "Second", "Third"])
+
+    assert [r.text for r in results] == ["First", "Second", "Third"]
+    assert failed == []
+    assert calls.count("Second") == 4
+    base = _tts_module.CONCURRENCY_BASE_DELAY_SECONDS
+    assert [int(d // 1) for d in sleeps] == [int(base), int(base * 2), int(base * 4)]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_concurrency_delay_is_capped(tts_service, fast_retries, sleeps, monkeypatch):
+    fake, _ = _flaky({"Only": [_CONC()] * 8})
+    monkeypatch.setattr(_tts_module, "generate", fake)
+    results, failed = await tts_service.generate_speech_batch_detailed(["Only"])
+    assert failed == [] and len(results) == 1
+    assert len(sleeps) == 8
+    assert max(sleeps) < _tts_module.CONCURRENCY_MAX_DELAY_SECONDS + 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_concurrency_errors_beyond_extra_retries_fail(tts_service, fast_retries, sleeps, monkeypatch):
+    extra = _tts_module.CONCURRENCY_MAX_EXTRA_RETRIES
+    fake, calls = _flaky({"Only": [_CONC()] * 50})
+    monkeypatch.setattr(_tts_module, "generate", fake)
+
+    results, failed = await tts_service.generate_speech_batch_detailed(["Only", "Ok"])
+
+    assert failed == [1]
+    assert [r.text for r in results] == ["Ok"]
+    assert calls.count("Only") == extra + 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_max_parallel_limits_peak_concurrency(tts_service, fast_retries, monkeypatch):
+    lock = _threading.Lock()
+    active, peak = [0], [0]
+    def slow_generate(text, *args, **kwargs):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        _time.sleep(0.03)
+        with lock:
+            active[0] -= 1
+        return b"audio"
+    monkeypatch.setattr(_tts_module, "generate", slow_generate)
+
+    results = await tts_service.generate_speech_batch([f"l{i}" for i in range(12)], max_parallel=3)
+
+    assert len(results) == 12
+    assert peak[0] == 3
+
+
+class _FakeClock:
+    """Stands in for the `time` module inside tts; each sleep advances it."""
+    def __init__(self, step):
+        self.now = 1000.0
+        self.step = step
+    def monotonic(self):
+        return self.now
+    def __getattr__(self, name):
+        return getattr(_time, name)
+
+
+@pytest.fixture
+def clock_sleeps(monkeypatch):
+    def make(step):
+        clock = _FakeClock(step)
+        rec = []
+        async def fake_sleep(d):
+            rec.append(d)
+            clock.now += clock.step
+        monkeypatch.setattr(_tts_module, "time", clock)
+        monkeypatch.setattr(_tts_module.asyncio, "sleep", fake_sleep)
+        return rec
+    return make
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_concurrency_errors_past_window_fail_without_retry(tts_service, fast_retries, clock_sleeps, monkeypatch):
+    rec = clock_sleeps(_tts_module.CONCURRENCY_RETRY_WINDOW_SECONDS + 1)
+    fake, calls = _flaky({"Only": [_CONC()] * 50})
+    monkeypatch.setattr(_tts_module, "generate", fake)
+
+    results, failed = await tts_service.generate_speech_batch_detailed(["Only", "Ok"])
+
+    assert failed == [1]
+    assert [r.text for r in results] == ["Ok"]
+    assert calls.count("Only") == 2   # one retry inside window, then window expired
+    assert len(rec) == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_concurrency_errors_inside_window_still_retry(tts_service, fast_retries, clock_sleeps, monkeypatch):
+    rec = clock_sleeps(1.0)
+    fake, calls = _flaky({"Only": [_CONC()] * 3})
+    monkeypatch.setattr(_tts_module, "generate", fake)
+
+    results, failed = await tts_service.generate_speech_batch_detailed(["Only"])
+
+    assert failed == [] and len(results) == 1
+    assert calls.count("Only") == 4
+    assert len(rec) == 3

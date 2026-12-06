@@ -27,6 +27,9 @@ numpy==2.2.4
 python-dotenv==1.0.0
 requests==2.32.5  # ElevenLabs error handling, episode downloader
 
+# LLM orchestration (dialogue checker, background routing)
+anthropic==2.17.0
+
 # Testing (Section 14: Testing Strategy)
 pytest==7.4.4
 pytest-asyncio==0.23.3
