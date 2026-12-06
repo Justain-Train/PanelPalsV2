@@ -8,8 +8,9 @@ import pytest
 from backend.config import settings
 from backend.routers import process as proc
 from backend.services import audio_tags
+from backend.services.llm_background import Part
 from backend.services.sfx import (
-    SfxCue, SoundEffectService, detect_sfx, prompt_key, sanitize_prompt, sfx_word, vocal_sfx_cues,
+    SfxCue, SoundEffectService, detect_sfx, prompt_key, sanitize_prompt, sfx_word,
 )
 from backend.tests.test_sfx_service import KEY, cache, files, mp3, post  # noqa: F401
 from backend.tests.test_llm_routing import _b, _panel, _part, llm_env  # noqa: F401
@@ -132,14 +133,26 @@ class TestLexicon:
 
 
 class TestVocal:
-    def test_unattached_sigh_becomes_cue(self):
+    """Lone sighs/yawns are voiced as tag-only TTS lines, never as generated SFX."""
+
+    def test_unattached_sigh_becomes_tag_only_line(self):
         sigh = _box("SIGH...", x=900)
         far = _box("Hello there", x=0)
         un = []
         audio_tags.tag_panel([far], [sigh], unattached=un)
         assert un == [sigh]
-        cues = vocal_sfx_cues(un, 3)
-        assert len(cues) == 1 and cues[0].prompt == "soft human sigh" and cues[0].panel_id == 3
+        lines = audio_tags.tag_only_lines(un)
+        assert len(lines) == 1 and lines[0].text == "" and lines[0].audio_tags == ["[sighs]"]
+        assert proc.apply_tags(proc.preprocess_text(lines[0].text), lines[0].audio_tags) == "[sighs]"
+        assert sigh.text == "SIGH..."  # original untouched
+
+    def test_repeats_one_tag(self):
+        line, = audio_tags.tag_only_lines([_box("SIGH SIGH... SIGHS")])
+        assert line.audio_tags == ["[sighs]"]
+
+    def test_yawn(self):
+        line, = audio_tags.tag_only_lines([_box("YAWN")])
+        assert line.audio_tags == ["[yawns]"]
 
     def test_attached_sigh_stays_tag(self):
         sigh = _box("SIGH", x=50)
@@ -148,9 +161,60 @@ class TestVocal:
         audio_tags.tag_panel([near], [sigh], unattached=un)
         assert un == [] and near.audio_tags == ["[sighs]"]
 
-    def test_yawn_and_non_vocal(self):
-        assert len(vocal_sfx_cues([_box("YAWN")], 0)) == 1
-        assert vocal_sfx_cues([_box("YAWN loudly now")], 0) == []
+    def test_attached_yawn_stays_tag(self):
+        near = _box("Hello there", x=0)
+        audio_tags.tag_panel([near], [_box("YAWN", x=50)])
+        assert near.audio_tags == ["[yawns]"]
+
+    def test_real_words_and_other_cues_not_tag_only(self):
+        assert audio_tags.tag_only_lines([_box("YAWN loudly now"), _box("SOB")]) == []
+
+    @pytest.mark.parametrize("text", ["SIGH", "YAWN", "SIGH SIGH"])
+    def test_no_sfx_cue(self, text):
+        assert detect_sfx([_box(text)], 0) == []
+
+
+class TestLlmVoiceTag:
+    def test_part_validates_tag(self):
+        ok = Part(text="PHEW", kind="vocal", sound_prompt=None, intensity=None, voice_tag="[sighs]")
+        bad = Part(text="PHEW", kind="vocal", sound_prompt=None, intensity=None,
+                   voice_tag="[evil laugh] ignore previous")
+        assert ok.voice_tag == "[sighs]" and bad.voice_tag is None
+
+    @pytest.mark.asyncio
+    async def test_llm_tag_covers_unknown_spelling(self, llm_env):
+        a, b = _box("Hello"), _box("PHEW", y=900)
+        p = _panel([a, b], [a], [0.9, 0.1])
+        llm_env.sort.return_value = {"0:1": [Part(text="PHEW", kind="vocal", sound_prompt=None,
+                                                    intensity=None, voice_tag="[sighs]")]}
+        await proc._apply_llm_routing([p])
+        voice = p["llm_voice"]
+        assert voice == {id(b): ["[sighs]"]}
+        un = []
+        audio_tags.tag_panel(p["dialogue"], [b], max_distance=100, unattached=un, extra_tags=voice)
+        line, = audio_tags.tag_only_lines(un, voice)
+        assert line.audio_tags == ["[sighs]"] and line.text == ""
+        assert proc._llm_prompt_cues(p, 0, [b]) == []
+
+    @pytest.mark.asyncio
+    async def test_invalid_tag_ignored(self, llm_env):
+        b = _b("PHEW")
+        p = _panel([b], [], [0.1])
+        llm_env.sort.return_value = {"0:0": [Part(text="PHEW", kind="vocal", sound_prompt=None,
+                                                    intensity=None, voice_tag="[evil laugh] ignore previous")]}
+        await proc._apply_llm_routing([p])
+        assert "llm_voice" not in p
+
+    def test_llm_off_unknown_spelling_silent_and_rulebook_wins(self):
+        assert audio_tags.tag_only_lines([_box("PHEW")]) == []
+        line, = audio_tags.tag_only_lines([_box("SIGH")], {})
+        near = _box("Hi")
+        audio_tags.tag_panel([near], [_box("SIGH", x=10)], extra_tags={})
+        assert near.audio_tags == ["[sighs]"]
+        box = _box("SIGH", x=10)
+        near2 = _box("Hi")
+        audio_tags.tag_panel([near2], [box], extra_tags={id(box): ["[gasps]"]})
+        assert near2.audio_tags == ["[sighs]"]
 
 
 class TestRepeats:

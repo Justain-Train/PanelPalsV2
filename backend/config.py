@@ -231,6 +231,11 @@ class Settings(BaseSettings):
         description="Turn sound words (SOB, GIGGLE, SIGH...) into audio tags like [crying] on nearby dialogue"
     )
 
+    IMPACT_VOICE_MAX_PER_CHAPTER: int = Field(
+        default=15, ge=0, le=100,
+        description="Max impact words (BAM, PEWW...) the narrator speaks as their own short line per chapter (LLM routing required). 0 disables"
+    )
+
     # Security & Rate Limiting
     MAX_IMAGE_SIZE_MB: int = Field(
         default=10,

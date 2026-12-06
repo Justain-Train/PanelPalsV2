@@ -280,7 +280,7 @@ def router_env():
         get_stitcher.return_value.stitch_audio_clips_with_duration = stitch
         sfx_cls.return_value.get_clip.side_effect = lambda cue: AudioSegment.silent(duration=200)
         yield SimpleNamespace(settings=settings, sfx_cls=sfx_cls, captured=captured,
-                              get_tts=get_tts)
+                              get_tts=get_tts, get_grouper=get_grouper)
 
 
 def _post():
@@ -576,3 +576,35 @@ async def test_sfx_leaves_a_slot_for_tts(monkeypatch):
     await sfx
     assert len(results) == 3
     assert sfx_peak["peak"] == 1
+
+
+@pytest.mark.integration
+class TestRouterVocalTags:
+    def _run(self, router_env, texts, tags_on=True):
+        bubbles = [TextBubble(text=t, bounding_box=_bb(top), reading_order=i + 1, panel_id=0)
+                   for i, (t, top) in enumerate(texts)]
+        router_env.settings.TTS_AUDIO_TAGS = tags_on
+        router_env.settings.SFX_ENABLED = True
+        voc = ("SIGH", "YAWN")
+
+        def split(bs, w, h, image=None):
+            return ([b for b in bs if not any(v in b.text for v in voc)],
+                    [b for b in bs if any(v in b.text for v in voc)])
+        classifier = SimpleNamespace(collect_ml_data=False,
+                                     ml_data_collector=SimpleNamespace(output_dir="unused"),
+                                     split_text_bubbles=split)
+        with patch.object(proc, "get_text_box_classifier", new=lambda: classifier):
+            router_env.get_grouper.return_value.group_into_bubbles.return_value = bubbles
+            assert _post().status_code == 200
+        return [r.text for r in router_env.captured["results"]], router_env.sfx_cls
+
+    @pytest.mark.parametrize("sigh,expected", [("SIGH", "[sighs]"), ("SIGH SIGH...", "[sighs]"), ("YAWN", "[yawns]")])
+    def test_lone_vocal_is_tag_only_in_reading_position(self, router_env, sigh, expected):
+        texts, sfx_cls = self._run(router_env, [("Hello there", 10), (sigh, 700), ("Good bye", 1500)])
+        assert texts == ["Hello there", expected, "Good bye"]
+        sfx_cls.return_value.get_clip.assert_not_called()
+
+    def test_tags_off_is_silent(self, router_env):
+        texts, sfx_cls = self._run(router_env, [("Hello there", 10), ("SIGH", 700), ("Good bye", 1500)], tags_on=False)
+        assert texts == ["Hello there", "Good bye"]
+        sfx_cls.return_value.get_clip.assert_not_called()

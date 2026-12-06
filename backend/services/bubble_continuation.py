@@ -375,6 +375,9 @@ class BubbleContinuationDetector:
                             logger.info(f"    Curr bubble[{curr_idx}] already merged, skipping")
                             continue
                         
+                        if getattr(curr_bubble, "standalone", False) or getattr(prev_bubble, "standalone", False):
+                            continue
+
                         # Prevent cross-panel merging if panels are not adjacent
                         if prev_bubble.panel_id >= 0 and curr_bubble.panel_id >= 0:
                             panel_distance = abs(curr_bubble.panel_id - prev_bubble.panel_id)

@@ -15,10 +15,11 @@ Cues come from two places:
 Tags are applied after TTS preprocessing, which would otherwise strip the brackets.
 """
 
+import copy
 import logging
 import math
 import re
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,7 @@ CUE_TAGS: List[Tuple[re.Pattern, str]] = [
     (re.compile(r"HEH|HE(?:HE)+H?|GIGGLES?|CHUCKLES?|SNICKERS?"), "[chuckles]"),
     (re.compile(r"SOBS?|SNIFF(?:LE)?S?|WEEPS?|HIC"), "[crying]"),
     (re.compile(r"SIGHS?|HAA+"), "[sighs]"),
+    (re.compile(r"YAWNS?"), "[yawns]"),
     (re.compile(r"GASPS?|STARTLED"), "[gasps]"),
     (re.compile(r"WHISPERS?|MURMURS?|MUTTERS?|MUMBLES?"), "[whispers]"),
     (re.compile(r"SHOUTS?|YELLS?"), "[shouting]"),
@@ -128,7 +130,8 @@ def _distance(a, b) -> float:
 
 
 def tag_panel(kept: List, removed: List, max_distance: float = MAX_NEIGHBOUR_DISTANCE,
-              unattached: Optional[List] = None) -> int:
+              unattached: Optional[List] = None,
+              extra_tags: Optional[Dict[int, List[str]]] = None) -> int:
     """
     Add audio tags to a panel's dialogue bubbles (mutates them in place).
 
@@ -140,6 +143,8 @@ def tag_panel(kept: List, removed: List, max_distance: float = MAX_NEIGHBOUR_DIS
             attach to a dialogue bubble
         unattached: If given, background boxes whose sound word found no
             dialogue bubble within range are appended to it
+        extra_tags: Optional {id(box): tags} (e.g. from the LLM) used when the
+            rulebook finds no tag for a background box
 
     Returns:
         Number of tags added
@@ -156,7 +161,7 @@ def tag_panel(kept: List, removed: List, max_distance: float = MAX_NEIGHBOUR_DIS
             added += len(bubble.audio_tags) - before
 
     for sfx in removed:
-        tags = bubble_cue_tags(sfx.text)
+        tags = bubble_cue_tags(sfx.text) or list((extra_tags or {}).get(id(sfx), []))
         if not tags:
             continue
         if not kept:
@@ -179,6 +184,36 @@ def tag_panel(kept: List, removed: List, max_distance: float = MAX_NEIGHBOUR_DIS
     return added
 
 
+VOICE_TAGS = frozenset(tag for _, tag in CUE_TAGS)
+_TAG_ONLY_TAGS = {"[sighs]", "[yawns]"}
+
+
+def valid_voice_tag(tag) -> Optional[str]:
+    """The tag if it is one of the allowed audio tags, else None."""
+    return tag if isinstance(tag, str) and tag in VOICE_TAGS else None
+
+
+def tag_only_lines(unattached: Sequence, extra_tags: Optional[Dict[int, List[str]]] = None) -> List:
+    """
+    Copies of unattached sigh/yawn boxes (or boxes the LLM tagged) as tag-only
+    TTS lines: empty text, so the word itself is not spoken, just e.g. '[sighs]'.
+    """
+    lines = []
+    for box in unattached:
+        tags = bubble_cue_tags(box.text)
+        if tags and not set(tags) <= _TAG_ONLY_TAGS:
+            continue
+        tags = tags or list((extra_tags or {}).get(id(box), []))
+        if not tags:
+            continue
+        line = copy.copy(box)
+        line.text = ""
+        line.audio_tags = merge_tags([], tags)
+        lines.append(line)
+        logger.info(f"🎭 Unattached '{box.text}' → tag-only line {line.audio_tags}")
+    return lines
+
+
 def apply_tags(text: str, tags: Sequence[str]) -> str:
     """Prefix preprocessed TTS text with its audio tags: '[laughs] That was great!'."""
     tags = list(tags)[:MAX_TAGS_PER_BUBBLE]
@@ -186,3 +221,26 @@ def apply_tags(text: str, tags: Sequence[str]) -> str:
         return text
     prefix = " ".join(tags)
     return f"{prefix} {text}" if text else prefix
+
+
+IMPACT_TAGS = ("[shouting]", "[loudly]", "[excited]")
+IMPACT_MAX_LETTERS = 12
+
+
+def impact_tag(tag) -> str:
+    """The tag if allowed for voiced impacts, else '[shouting]'."""
+    return tag if isinstance(tag, str) and tag in IMPACT_TAGS else IMPACT_TAGS[0]
+
+
+def impact_word(ocr_text: str, llm_text: str) -> Optional[str]:
+    """
+    Word the narrator speaks for an impact sound: 'BAM!'. The LLM's token must be a whole
+    letters-only token of the OCR text (no invented words); letter runs collapse to 2.
+    """
+    want = _letters(llm_text.split()[0]) if isinstance(llm_text, str) and llm_text.split() else ""
+    if not want or not isinstance(ocr_text, str):
+        return None
+    if not any(_letters(t) == want and re.fullmatch(r"[A-Za-z]+", re.sub(r"[^\w]", "", t)) for t in ocr_text.split()):
+        return None
+    word = re.sub(r"(.)\1{2,}", r"\1\1", want)
+    return f"{word}!" if 1 <= len(word) <= IMPACT_MAX_LETTERS else None

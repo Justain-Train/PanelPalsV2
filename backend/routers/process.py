@@ -6,6 +6,7 @@ POST /process/chapter - Full OCR → TTS pipeline
 
 import logging
 import asyncio
+import copy
 import io
 import re
 from dataclasses import replace
@@ -17,10 +18,12 @@ from pydantic import BaseModel, Field, field_validator
 
 from backend.config import settings
 from backend.security import enforce_request_limits
-from backend.services.audio_tags import tag_panel, apply_tags, bubble_cue_tags
+from backend.services.audio_tags import (
+    tag_panel, apply_tags, tag_only_lines, valid_voice_tag, impact_word, impact_tag,
+)
 from backend.services.timing import StageTimer
 from backend.services.sfx import (
-    detect_sfx, strip_dialogue_sfx, sfx_word, SoundEffectService, SfxCue, sanitize_prompt, vocal_sfx_cues,
+    detect_sfx, strip_dialogue_sfx, sfx_word, SoundEffectService, SfxCue, sanitize_prompt,
 )
 from backend.services.ambience import AmbienceLibrary
 from backend.services.llm_client import llm_available, CallBudget
@@ -190,8 +193,15 @@ async def _apply_llm_routing(panels: list) -> set:
         if action == "keep":
             panel, b = by_key[key]
             for p in parts:
+                if p.kind == "vocal" and valid_voice_tag(p.voice_tag):
+                    panel.setdefault("llm_voice", {}).setdefault(id(b), [p.voice_tag])
                 if p.kind != "sfx" or not p.text.split():
                     continue
+                if p.voice_impact and settings.IMPACT_VOICE_MAX_PER_CHAPTER > 0:
+                    word = impact_word(b.text, p.text)
+                    if word:  # narrator voices it; no clip for the same box
+                        panel.setdefault("llm_impact", []).append((b, word, impact_tag(p.impact_tag)))
+                        continue
                 token = re.sub(r"[^A-Za-z]", "", p.text.split()[0]).upper()
                 canon = sfx_word(token)
                 if canon is not None:
@@ -750,6 +760,7 @@ async def process_chapter(
             drop_ids = await _apply_llm_routing(panels)
             timer.lap("llm")
 
+        impacts_left = settings.IMPACT_VOICE_MAX_PER_CHAPTER
         for image_idx, panel in enumerate(panels):
             if panel is None:
                 filtered_bubble_groups.append([])
@@ -763,13 +774,34 @@ async def process_chapter(
             ambience_background = panel["background"]
             background_bubbles = [b for b in ambience_background if id(b) not in drop_ids]
 
-            # Sound words (SOB, GIGGLE...) in or next to dialogue → audio tags
-            unattached = []
+            # Impact words (BAM, PEWW...) the narrator voices: own line, capped per chapter
+            voiced_ids = set()
+            impact_lines = []
+            for b, word, tag in panel.get("llm_impact", []):
+                if impacts_left <= 0:
+                    break
+                if id(b) in voiced_ids or not any(b is x for x in background_bubbles):
+                    continue
+                line = copy.copy(b)
+                line.text = word
+                line.audio_tags = [tag] if settings.TTS_AUDIO_TAGS else []
+                line.standalone = True
+                impact_lines.append(line)
+                voiced_ids.add(id(b))
+                impacts_left -= 1
+                logger.info(f"🔊 Impact '{word}' voiced as its own line in panel {image_idx}")
+            background_bubbles = [b for b in background_bubbles if id(b) not in voiced_ids]
+
+            # Sound words (SOB, GIGGLE...) in or next to dialogue → audio tags.
+            # Lone sighs/yawns (and LLM-tagged vocal sounds) with no neighbour become tag-only TTS lines.
             if settings.TTS_AUDIO_TAGS:
-                tag_panel(filtered_bubbles, background_bubbles, unattached=unattached)
-                vocal_candidates = unattached + [b for b in background_bubbles if not bubble_cue_tags(b.text)]
-            else:
-                vocal_candidates = list(background_bubbles)
+                unattached = []
+                llm_voice = panel.get("llm_voice", {})
+                tag_panel(filtered_bubbles, background_bubbles, unattached=unattached, extra_tags=llm_voice)
+                for line in tag_only_lines(unattached, llm_voice):
+                    at = next((i for i, d in enumerate(filtered_bubbles)
+                               if d.bounding_box.top > line.bounding_box.top), len(filtered_bubbles))
+                    filtered_bubbles.insert(at, line)
 
             # Physical sound effects (BANG, KNOCK...) become optional audio clips
             if settings.SFX_ENABLED:
@@ -779,9 +811,14 @@ async def process_chapter(
                     _apply_llm_placements(lex_cues, panel)
                     sfx_cues.extend(lex_cues)
                     sfx_cues.extend(_llm_prompt_cues(panel, image_idx, background_bubbles))
-                    sfx_cues.extend(vocal_sfx_cues(vocal_candidates, image_idx))
                 except Exception as e:
                     logger.warning(f"SFX detection failed for panel {image_idx}: {type(e).__name__}")
+
+            # Inserted after SFX stripping so the voiced word stays in its own line
+            for line in impact_lines:
+                at = next((i for i, d in enumerate(filtered_bubbles)
+                           if d.bounding_box.top > line.bounding_box.top), len(filtered_bubbles))
+                filtered_bubbles.insert(at, line)
 
             if settings.AMBIENCE_ENABLED:
                 _add_ambience_signals(

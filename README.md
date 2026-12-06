@@ -140,6 +140,10 @@ Off by default. With `SFX_ENABLED=true`, physical sound words (BANG, KNOCK, CRAS
 
 Prompts are neutral (the word and loudness only, no story context). A possible follow-up is feeding panel context into the prompt.
 
+## Impact sounds
+
+When LLM routing is on, the LLM picks short, punchy impact words (BAM, POW, CRASH, PEWW) and the narrator says each as its own short line, e.g. "[shouting] Bam!" (the tag needs `TTS_AUDIO_TAGS=true`). The word must appear in the box's OCR text; stretched letters are shortened (BAAAM becomes BAAM). Ambient or soft sounds stay silent. `IMPACT_VOICE_MAX_PER_CHAPTER` (default 15, `0` = off) caps how many are voiced. Without the LLM nothing changes. Generated sound-effect clips are still off by default (`SFX_ENABLED=false`); a voiced word never also gets a clip.
+
 ## Security
 
 - **API keys**: `X-API-Key` checked against `API_KEYS` (JSON list, e.g. `["key1","key2"]`) with a constant-time comparison. With no keys and `DEBUG=false` the endpoint returns 503 instead of running open. Generate keys with `openssl rand -hex 32`.

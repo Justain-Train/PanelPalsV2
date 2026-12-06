@@ -219,28 +219,6 @@ def prompt_key(prompt: str) -> str:
     return "p_" + hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16]
 
 
-# Vocal sounds with no dialogue to tag become SFX (SNORE is a lexicon word)
-VOCAL_SFX_PROMPTS = {
-    "SIGH": "soft human sigh", "SIGHS": "soft human sigh",
-    "YAWN": "a person yawning", "YAWNS": "a person yawning",
-}
-
-
-def vocal_sfx_cues(boxes: Sequence, panel_id: Any) -> List[SfxCue]:
-    """Boxes made only of SIGH/YAWN words → prompt cues (caller passes only boxes left unattached)."""
-    cues: List[SfxCue] = []
-    for box in boxes:
-        words = [w.upper() for w in re.findall(r"[A-Za-z]+", getattr(box, "text", "") or "")]
-        if not words or len(words) > MAX_SFX_TOKENS or any(w not in VOCAL_SFX_PROMPTS for w in words):
-            continue
-        prompt = sanitize_prompt(VOCAL_SFX_PROMPTS[words[0]])
-        word = "SIGH" if words[0].startswith("SIGH") else "YAWN"
-        cues.append(SfxCue(word=word, intensity=INTENSITY_SOFT, panel_id=panel_id,
-                           bbox=getattr(box, "bounding_box", None), prompt=prompt))
-        logger.info(f"💨 Unattached vocal SFX '{word}' in panel {panel_id}")
-    return cues
-
-
 def _is_stretched(word: str) -> bool:
     return re.search(r"(.)\1\1", word) is not None
 
