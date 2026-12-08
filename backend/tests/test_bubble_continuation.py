@@ -258,6 +258,16 @@ class TestBubbleContinuationDetector:
         # Third bubble should be unchanged
         assert merged[2].text == "Nothing much."
     
+    def test_merge_keeps_first_bubble_speaker(self):
+        """A merged continuation keeps the first bubble's speaker."""
+        first = create_bubble("Hey, what are you", left=100, top=450, width=200, height=50)
+        first.speaker = "adult_female"
+        second = create_bubble("doing over there?", left=100, top=10, width=200, height=40)
+        second.speaker = "child_male"
+        merged = self.detector.detect_and_merge_continuations([[first], [second]], [500, 500])
+        assert len(merged) == 1
+        assert merged[0].speaker == "adult_female"
+
     def test_merge_no_continuations(self):
         """Test when there are no continuations (complete sentences with punctuation)."""
         # Image 1 (height=500): Complete sentences

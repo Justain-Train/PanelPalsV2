@@ -185,7 +185,22 @@ class AudioStitcher:
                 segment = segment.set_sample_width(sample_width)
             return segment
 
-        silence = normalize(AudioSegment.silent(duration=self.pause_duration_ms, frame_rate=frame_rate))
+        silence_cache = {}
+
+        def silence_for(duration_ms: int) -> AudioSegment:
+            if duration_ms not in silence_cache:
+                silence_cache[duration_ms] = normalize(
+                    AudioSegment.silent(duration=duration_ms, frame_rate=frame_rate)
+                )
+            return silence_cache[duration_ms]
+
+        # gap_ms[pos] = pause before kept clip pos (0 for the first); gap_ms[len(kept)] = 0 (after the last)
+        gap_ms = [0]
+        for idx, _ in kept[1:]:
+            own = getattr(sorted_results[idx], "pause_before_ms", None)
+            gap_ms.append(self.pause_duration_ms if own is None else max(0, int(own)))
+        gap_ms.append(0)
+        gap_bytes = [len(silence_for(ms).raw_data) if ms > 0 else 0 for ms in gap_ms]
 
         has_sfx = any(sorted_results[idx].optional for idx, _ in kept) or any(
             o[1] is not None for o in overlay_decoded
@@ -217,8 +232,9 @@ class AudioStitcher:
             part_bounds.append((offset, offset + len(raw)))
             offset += len(raw)
             if pos < len(kept) - 1:
-                parts.append(silence.raw_data)
-                offset += len(silence.raw_data)
+                gap_raw = silence_for(gap_ms[pos + 1]).raw_data
+                parts.append(gap_raw)
+                offset += len(gap_raw)
 
         data = b"".join(parts)
 
@@ -230,23 +246,21 @@ class AudioStitcher:
         if overlays_by_idx:
             buf = bytearray(data)
             frame_bytes = sample_width * channels
-            pause_bytes = len(silence.raw_data)
-            last_pos = len(kept) - 1
             for pos, (idx, _) in enumerate(kept):
                 items = overlays_by_idx.get(idx)
                 if not items:
                     continue
                 start, end = part_bounds[pos]
-                pre_bytes = pause_bytes if pos > 0 else 0
-                post_bytes = pause_bytes if pos < last_pos else 0
+                pre_bytes = gap_bytes[pos]
+                post_bytes = gap_bytes[pos + 1]
                 win_start, win_end = start - pre_bytes, end + post_bytes
                 window = AudioSegment(
                     data=bytes(buf[win_start:win_end]),
                     sample_width=sample_width, frame_rate=frame_rate, channels=channels,
                 )
-                pre_ms = self.pause_duration_ms if pos > 0 else 0
-                line_ms = len(window) - pre_ms - (self.pause_duration_ms if pos < last_pos else 0)
-                gap_ms = int(settings.SFX_OVERLAP_MIN_GAP_MS)
+                pre_ms = gap_ms[pos]
+                line_ms = len(window) - pre_ms - gap_ms[pos + 1]
+                min_gap_ms = int(settings.SFX_OVERLAP_MIN_GAP_MS)
                 hit_ms = int(settings.SFX_HIT_SPACING_MS)
                 prev_onset = None
                 for seg, intensity, placement, hits in items:
@@ -266,7 +280,7 @@ class AudioStitcher:
                         rel = -min(pre_ms, OVERLAY_LEAD_MS)
                     at = pre_ms + rel
                     if prev_onset is not None:
-                        at = max(at, prev_onset + gap_ms)
+                        at = max(at, prev_onset + min_gap_ms)
                     for k in range(hits):
                         onset = at + k * hit_ms
                         room = len(window) - onset
@@ -285,7 +299,7 @@ class AudioStitcher:
 
         if ambience:
             data = self._mix_ambience(
-                data, ambience, kept, sorted_results, part_bounds, len(silence.raw_data),
+                data, ambience, kept, sorted_results, part_bounds, gap_bytes,
                 normalize, speech_ref, frame_rate, channels, sample_width,
             )
 
@@ -308,13 +322,12 @@ class AudioStitcher:
     
     @staticmethod
     def _mix_ambience(
-        data, ambience, kept, sorted_results, part_bounds, pause_bytes,
+        data, ambience, kept, sorted_results, part_bounds, gap_bytes,
         normalize, speech_ref, frame_rate, channels, sample_width,
     ) -> bytes:
         """Mix one ducked, looped bed per scene into the joined PCM data (same length)."""
         frame_bytes = sample_width * channels
         buf = bytearray(data)
-        last_pos = len(kept) - 1
 
         def ms_of(nbytes: int) -> int:
             return int(round(nbytes / frame_bytes / frame_rate * 1000))
@@ -329,8 +342,8 @@ class AudioStitcher:
                 if not positions or bed is None:
                     continue
                 p0, p1 = positions[0], positions[-1]
-                span_start = part_bounds[p0][0] - (pause_bytes if p0 > 0 else 0)
-                span_end = part_bounds[p1][1] + (pause_bytes if p1 < last_pos else 0)
+                span_start = part_bounds[p0][0] - gap_bytes[p0]
+                span_end = part_bounds[p1][1] + gap_bytes[p1 + 1]
                 span_ms = ms_of(span_end - span_start)
                 if span_ms <= 0 or len(bed) < AMBIENCE_MIN_BED_MS:
                     continue
@@ -467,7 +480,8 @@ class AudioStitcher:
             
             # Add pause duration (except after last clip)
             if idx < len(tts_results) - 1:
-                total_duration_ms += self.pause_duration_ms
+                own = getattr(tts_results[idx + 1], "pause_before_ms", None)
+                total_duration_ms += self.pause_duration_ms if own is None else max(0, int(own))
         
         logger.info(f"Total duration: {total_duration_ms}ms for {len(tts_results)} clips")
         

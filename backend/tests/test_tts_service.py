@@ -594,3 +594,150 @@ async def test_concurrency_errors_inside_window_still_retry(tts_service, fast_re
     assert failed == [] and len(results) == 1
     assert calls.count("Only") == 4
     assert len(rec) == 3
+
+
+# Per-line voices
+
+def _voices_used(mock_generate):
+    return {c.kwargs["text"]: c.kwargs["voice"].voice_id for c in mock_generate.call_args_list}
+
+
+@pytest.mark.unit
+@pytest.mark.elevenlabs
+@pytest.mark.asyncio
+@patch('backend.services.tts.generate')
+async def test_batch_mixed_voices(mock_generate, tts_service, mock_audio_bytes):
+    """Each line is generated with its own voice; None uses the batch voice."""
+    mock_generate.return_value = mock_audio_bytes
+    results = await tts_service.generate_speech_batch(
+        ["a", "b", "c"], voice_id="batchvoice1", voice_ids=["voiceA1", None, "voiceC3"]
+    )
+    assert _voices_used(mock_generate) == {"a": "voiceA1", "b": "batchvoice1", "c": "voiceC3"}
+    assert [r.voice_id for r in results] == ["voiceA1", "batchvoice1", "voiceC3"]
+
+
+@pytest.mark.unit
+@pytest.mark.elevenlabs
+@pytest.mark.asyncio
+@patch('backend.services.tts.generate')
+async def test_batch_legacy_single_voice(mock_generate, tts_service, mock_audio_bytes):
+    """Without voice_ids every line uses the batch voice."""
+    mock_generate.return_value = mock_audio_bytes
+    results = await tts_service.generate_speech_batch(["a", "b"], voice_id="batchvoice1")
+    assert set(_voices_used(mock_generate).values()) == {"batchvoice1"}
+    assert all(r.voice_id == "batchvoice1" for r in results)
+
+
+@pytest.mark.unit
+@pytest.mark.elevenlabs
+@pytest.mark.asyncio
+@patch('backend.services.tts.generate')
+async def test_batch_invalid_voice_id_falls_back(mock_generate, tts_service, mock_audio_bytes):
+    """An invalid per-line voice id falls back to the batch voice."""
+    mock_generate.return_value = mock_audio_bytes
+    results = await tts_service.generate_speech_batch(
+        ["a", "b"], voice_id="batchvoice1", voice_ids=["bad id!", "voiceB2"]
+    )
+    assert _voices_used(mock_generate) == {"a": "batchvoice1", "b": "voiceB2"}
+    assert len(results) == 2
+
+
+@pytest.mark.unit
+@pytest.mark.elevenlabs
+@pytest.mark.asyncio
+async def test_batch_voice_ids_length_mismatch(tts_service):
+    """voice_ids must match texts in length."""
+    with pytest.raises(ValueError):
+        await tts_service.generate_speech_batch(["a", "b"], voice_ids=["voiceA1"])
+
+
+# Neighbour-line context (previous_text / next_text)
+
+from elevenlabs import Voice as _Voice, VoiceSettings as _VoiceSettings
+
+
+def _fake_post(captured):
+    def post(url, **kwargs):
+        captured.append((url, kwargs["json"]))
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.headers = {"Content-Type": "audio/mpeg"}
+        resp.iter_content.return_value = [b"ID3audio"]
+        cm = MagicMock()
+        cm.__enter__.return_value = resp
+        cm.__exit__.return_value = False
+        return cm
+    return post
+
+
+def _voice(vid="voiceA"):
+    return _Voice(voice_id=vid, settings=_VoiceSettings(stability=0.5, similarity_boost=0.75))
+
+
+@pytest.mark.unit
+def test_generate_sends_neighbour_context_when_given(monkeypatch):
+    captured = []
+    monkeypatch.setattr(_tts_module.requests, "post", _fake_post(captured))
+    _tts_module.generate("Hi", _voice(), "m", "k", previous_text="before", next_text="after")
+    assert captured[0][1]["previous_text"] == "before"
+    assert captured[0][1]["next_text"] == "after"
+
+
+@pytest.mark.unit
+def test_generate_payload_unchanged_without_context(monkeypatch):
+    captured = []
+    monkeypatch.setattr(_tts_module.requests, "post", _fake_post(captured))
+    _tts_module.generate("Hi", _voice(), "m", "k", previous_text="", next_text=None)
+    assert set(captured[0][1]) == {"text", "model_id", "voice_settings"}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_batch_passes_correct_neighbours_across_voices(tts_service, fast_retries, monkeypatch):
+    monkeypatch.setattr(_settings, "TTS_NEIGHBOUR_CONTEXT", True)
+    seen = {}
+    def fake(text, *args, **kwargs):
+        seen[text] = (kwargs.get("voice").voice_id, kwargs.get("previous_text"), kwargs.get("next_text"))
+        return b"audio"
+    monkeypatch.setattr(_tts_module, "generate", fake)
+
+    await tts_service.generate_speech_batch_detailed(
+        ["One", "Two", "Three"], voice_ids=["vA", "vB", "vC"])
+
+    assert seen["One"] == ("vA", None, "Two")
+    assert seen["Two"] == ("vB", "One", "Three")
+    assert seen["Three"] == ("vC", "Two", None)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_batch_context_disabled_sends_none(tts_service, fast_retries, monkeypatch):
+    monkeypatch.setattr(_settings, "TTS_NEIGHBOUR_CONTEXT", False)
+    seen = []
+    def fake(text, *args, **kwargs):
+        seen.append(("previous_text" in kwargs, "next_text" in kwargs))
+        return b"audio"
+    monkeypatch.setattr(_tts_module, "generate", fake)
+
+    await tts_service.generate_speech_batch_detailed(["One", "Two", "Three"])
+
+    assert seen == [(False, False)] * 3
+
+
+@pytest.mark.unit
+def test_clean_context_strips_tags_and_whitespace():
+    assert _tts_module._clean_context("[whispers]  Hello   [sighs] there", keep_end=True) == "Hello there"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("text", ["[sighs] ...", "...", "…", "", None])
+def test_clean_context_drops_empty_or_dots_only(text):
+    assert _tts_module._clean_context(text, keep_end=True) is None
+
+
+@pytest.mark.unit
+def test_clean_context_cap_keeps_correct_end():
+    cap = _tts_module.MAX_NEIGHBOUR_CONTEXT_CHARS
+    text = "a" * cap + "b" * cap
+    assert _tts_module._clean_context(text, keep_end=True) == "b" * cap
+    assert _tts_module._clean_context(text, keep_end=False) == "a" * cap

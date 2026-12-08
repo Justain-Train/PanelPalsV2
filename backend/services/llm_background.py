@@ -36,7 +36,9 @@ Split each item into parts when its words need different kinds (for example "SLI
 - "scenery_text": text drawn as part of the scene: signs, labels, screens, books, documents, name tags.
 - "meta": credits, author notes, watermarks, series logos, title or episode cards, "to be continued".
 - "garbage": OCR noise, unreadable fragments, or a pattern or texture that OCR mistook for text.
-- "should_read": the earlier step was probably wrong and this should be read aloud: speech, thought, narration, an in-world system window, or a content warning.
+- "should_read": the earlier step was probably wrong and this should be read aloud: a COMPLETE spoken or narrated line, thought, an in-world system window, or a content warning.
+
+RULE: words that are visibly cut off or truncated (for example "EART", "IRCE"), and lone words or scraps of in-world documents, letters or signs, are "scenery_text" or "garbage", never "should_read", even when a nearby line mentions them (for example a line about letters). Only a complete line belongs in "should_read".
 
 For "vocal" parts only, also give voice_tag: the audio tag the narrator should voice, chosen from exactly this list: VOICE_TAG_LIST. This works for any spelling of a breath or voice sound (SIGH, HAAH, PHEW, HUU, YAWN...). If none fits, null. Otherwise null.
 

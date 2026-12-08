@@ -27,6 +27,7 @@ class TextBubble:
     panel_id: int = -1  # Track which panel this bubble belongs to
     audio_tags: List[str] = field(default_factory=list)  # e.g. ["[laughs]"], applied at TTS time
     standalone: bool = False  # own TTS line (voiced impact word); never merged across images
+    speaker: str = "narrator"  # narrator | adult_female | adult_male | child_male | child_female
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary representation."""

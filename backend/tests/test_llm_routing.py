@@ -100,7 +100,74 @@ class TestApplyLlmRouting:
         assert ids == ["0:0", "0:1", "2:0", "2:1"]
         assert len(set(ids)) == len(ids)
         # neighbour context crosses panels
-        assert llm_env.check.call_args[0][0][2]["prev_text"] == "b"
+        assert llm_env.check.call_args[0][0][2]["prev_text"] == "a / b"
+
+    @pytest.mark.asyncio
+    async def test_context_two_per_side_joined_in_reading_order(self, llm_env):
+        bs = [_b(t, i * 10) for i, t in enumerate("abcde")]
+        p0, p1 = _panel(bs[:2], bs[:2], [0.5, 0.5]), _panel(bs[2:], bs[2:], [0.5] * 3)
+        await proc._apply_llm_routing([p0, p1])
+        items = llm_env.check.call_args[0][0]
+        assert (items[0]["prev_text"], items[0]["next_text"]) == ("", "b / c")
+        assert (items[2]["prev_text"], items[2]["next_text"]) == ("a / b", "d / e")
+        assert (items[4]["prev_text"], items[4]["next_text"]) == ("c / d", "")
+
+    @pytest.mark.asyncio
+    async def test_context_sees_reacting_line_past_background_bubble(self, llm_env):
+        a, bg, reply = _b("babble", 0), _b("rumble", 20), _b("What did you say?", 40)
+        p = _panel([a, bg, reply], [reply], [0.5, 0.5, 0.9])
+        await proc._apply_llm_routing([p])
+        assert llm_env.check.call_args[0][0][0]["next_text"] == "rumble / What did you say?"
+
+    @pytest.mark.asyncio
+    async def test_context_cap_keeps_tail_of_prev_and_head_of_next(self, llm_env):
+        cap = proc.CONTEXT_MAX_CHARS
+        pre, post = _b("P" * cap + "pre-end", 0), _b("post-start" + "N" * cap, 20)
+        mid = _b("mid", 10)
+        p = _panel([pre, mid, post], [pre, mid, post], [0.5] * 3)
+        await proc._apply_llm_routing([p])
+        items = llm_env.check.call_args[0][0]
+        assert len(items[1]["prev_text"]) == cap and items[1]["prev_text"].endswith("pre-end")
+        assert len(items[1]["next_text"]) == cap and items[1]["next_text"].startswith("post-start")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kind", ["garbage", "scenery_text"])
+    async def test_sorter_veto_skips_background_to_dialogue_flip(self, llm_env, kind, caplog):
+        a, b = _b("a", 0), _b("b", 20)
+        p = _panel([a, b], [a], [0.9, 0.5])
+        llm_env.check.return_value = ({"0:1": True}, {})
+        llm_env.sort.return_value = {"0:1": [_part(kind)]}
+        with caplog.at_level(logging.INFO):
+            await proc._apply_llm_routing([p])
+        assert p["dialogue"] == [a] and p["background"] == [b]
+
+    @pytest.mark.asyncio
+    async def test_sorter_veto_mixed_kinds_does_not_veto(self, llm_env):
+        a, b = _b("a", 0), _b("b", 20)
+        p = _panel([a, b], [a], [0.9, 0.5])
+        llm_env.check.return_value = ({"0:1": True}, {})
+        llm_env.sort.return_value = {"0:1": [_part("garbage"), _part("sfx")]}
+        await proc._apply_llm_routing([p])
+        assert b in p["dialogue"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("parts", [[_part("sfx")], [_part("vocal")], None])
+    async def test_no_veto_for_sfx_vocal_or_no_parts(self, llm_env, parts):
+        a, b = _b("a", 0), _b("b", 20)
+        p = _panel([a, b], [a], [0.9, 0.5])
+        llm_env.check.return_value = ({"0:1": True}, {})
+        llm_env.sort.return_value = {"0:1": parts} if parts else {}
+        await proc._apply_llm_routing([p])
+        assert p["dialogue"] == [a, b]
+
+    @pytest.mark.asyncio
+    async def test_veto_does_not_block_dialogue_to_background(self, llm_env):
+        a, b = _b("a", 0), _b("b", 20)
+        p = _panel([a, b], [a, b], [0.5, 0.5])
+        llm_env.check.return_value = ({"0:1": False}, {})
+        llm_env.sort.return_value = {"0:1": [_part("garbage")]}
+        await proc._apply_llm_routing([p])
+        assert p["dialogue"] == [a]
 
     @pytest.mark.asyncio
     async def test_exception_falls_back_unchanged(self, llm_env):

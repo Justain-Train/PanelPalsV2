@@ -111,7 +111,7 @@ def test_info_logs_exclude_text(parse, caplog):
     ("I WILL GO 500", "I WILL GO", "I WILL GO"),
     ("No", "No ...", None),
     ("hello there", "hello friend", None),
-    ("one two three", "three two one", None),
+    ("one two three", "three two one", "three two one"),  # reorder of same words
     ("IWISHI GO", "I WISH I GO", None),  # split into new tokens = added words
     ("I WISH1 GO", "I WISH I GO", None),
     ("I WI5H GO", "I WISH GO", "I WISH GO"),  # 1-char fix
@@ -136,6 +136,24 @@ def test_info_logs_exclude_text(parse, caplog):
     ("XXX FIRST OF ALL , MY JOB", "FIRST OF ALL , MY JOB", "FIRST OF ALL , MY JOB"),
     ("CURE YOUR INSOMNIA . 500", "CURE YOUR INSOMNIA .", "CURE YOUR INSOMNIA ."),
     ("DASSIVE SKULI", "PASSIVE SKILL", "PASSIVE SKILL"),
+    ("The to allude on them words of to seemed some affection sort too.,",
+     "The words of affection seemed to allude to some sort on them too.",
+     "The words of affection seemed to allude to some sort on them too."),  # scrambled OCR
+    ("The to allude on them words of to seemed some affection sort too.,",
+     "There seemed to be some sort of words of affection alluded to on them too.",
+     None),  # adds words
+    ("The to allude on them words of to seemed some affection sort too.,",
+     "Some words of affection seemed to allude to them too.", None),  # drops real words
+    ("The to allude on them words of to seemed some affection sort too.,",
+     "The words of affection seemed to allude to some sort on them too too.",
+     None),  # duplicated word
+    ("I am not going", "going I am", None),  # reorder drops negation
+    ("I am not going", "I am now going", None),
+    ("one www two three", "three two one", "three two one"),  # reorder + junk drop
+    ("apples Helo there", "there Hello apples", "there Hello apples"),  # reorder + 1-char fix
+    ("one two three", "three two one four", None),  # reorder adding a word
+    ("he did not kill her, I did", "I did not kill her, he did", None),  # negation moves clause
+    ("red green blue", "blue green red", "blue green red"),  # negation-free reorder ok
 ])
 def test_validate_cleanup_table(orig, cleaned, expected):
     assert ldc.validate_cleanup(orig, cleaned) == expected
@@ -193,6 +211,20 @@ def test_invalid_cleanup_rejected_valid_kept(reply):
              _item("b", 0.95, text="500", is_dialogue=True)]
     _, cleaned = ldc.check_and_clean(items, CallBudget(5))
     assert cleaned == {"b": ""}
+
+
+def test_reordered_cleanup_accepted(reply):
+    reply(("r", "dialogue", "three two one"))
+    _, cleaned = ldc.check_and_clean(
+        [_item("r", 0.95, text="one two three", is_dialogue=True)], CallBudget(5))
+    assert cleaned == {"r": "three two one"}
+
+
+def test_reordered_cleanup_with_added_word_rejected(reply):
+    reply(("r", "dialogue", "three two one four"))
+    _, cleaned = ldc.check_and_clean(
+        [_item("r", 0.95, text="one two three", is_dialogue=True)], CallBudget(5))
+    assert cleaned == {}
 
 
 def test_cleanup_when_band_item_labelled_dialogue(reply):

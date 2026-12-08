@@ -27,7 +27,8 @@ logger = logging.getLogger(__name__)
 CUE_TAGS: List[Tuple[re.Pattern, str]] = [
     (re.compile(r"(?:BW)?A?(?:HA){2,}H?|LAUGHS?|LAUGHING"), "[laughs]"),
     (re.compile(r"HEH|HE(?:HE)+H?|GIGGLES?|CHUCKLES?|SNICKERS?"), "[chuckles]"),
-    (re.compile(r"SOBS?|SNIFF(?:LE)?S?|WEEPS?|HIC"), "[crying]"),
+    (re.compile(r"SOBS?|WEEPS?|HIC"), "[crying]"),
+    (re.compile(r"SNIFF(?:LE)?S?"), "[sniffles]"),
     (re.compile(r"SIGHS?|HAA+"), "[sighs]"),
     (re.compile(r"YAWNS?"), "[yawns]"),
     (re.compile(r"GASPS?|STARTLED"), "[gasps]"),
@@ -40,6 +41,13 @@ CUE_TAGS: List[Tuple[re.Pattern, str]] = [
 ]
 
 MAX_TAGS_PER_BUBBLE = 2
+
+# Tags that are themselves a sound. ElevenLabs rejects a line with no text
+# besides tags, so only these may stand alone (as "[sighs] ...").
+SOUND_TAGS = frozenset({
+    "[sighs]", "[yawns]", "[laughs]", "[chuckles]", "[crying]",
+    "[gasps]", "[groans]", "[gulps]", "[shivering]", "[sniffles]",
+})
 
 # Max distance (pixels, between box centres) for a standalone sound word to
 # attach to a dialogue bubble in the same panel
@@ -185,7 +193,7 @@ def tag_panel(kept: List, removed: List, max_distance: float = MAX_NEIGHBOUR_DIS
 
 
 VOICE_TAGS = frozenset(tag for _, tag in CUE_TAGS)
-_TAG_ONLY_TAGS = {"[sighs]", "[yawns]"}
+_TAG_ONLY_TAGS = {"[sighs]", "[yawns]", "[sniffles]"}
 
 
 def valid_voice_tag(tag) -> Optional[str]:
@@ -204,6 +212,7 @@ def tag_only_lines(unattached: Sequence, extra_tags: Optional[Dict[int, List[str
         if tags and not set(tags) <= _TAG_ONLY_TAGS:
             continue
         tags = tags or list((extra_tags or {}).get(id(box), []))
+        tags = [t for t in tags if t in SOUND_TAGS]
         if not tags:
             continue
         line = copy.copy(box)
@@ -215,12 +224,20 @@ def tag_only_lines(unattached: Sequence, extra_tags: Optional[Dict[int, List[str
 
 
 def apply_tags(text: str, tags: Sequence[str]) -> str:
-    """Prefix preprocessed TTS text with its audio tags: '[laughs] That was great!'."""
-    tags = list(tags)[:MAX_TAGS_PER_BUBBLE]
+    """
+    Prefix preprocessed TTS text with its audio tags: '[laughs] That was great!'.
+    With no text, only sound tags are kept ('[sighs] ...'); delivery-only tags give ''
+    so the line is dropped.
+    """
+    tags = list(tags)
+    if not text:
+        sounds = [t for t in tags if t in SOUND_TAGS][:MAX_TAGS_PER_BUBBLE]
+        return " ".join(sounds) + " ..." if sounds else ""
+    tags = tags[:MAX_TAGS_PER_BUBBLE]
     if not tags:
         return text
     prefix = " ".join(tags)
-    return f"{prefix} {text}" if text else prefix
+    return f"{prefix} {text}"
 
 
 IMPACT_TAGS = ("[shouting]", "[loudly]", "[excited]")

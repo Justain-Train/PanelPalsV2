@@ -8,7 +8,8 @@ Section 5.2: Secure-by-default API design.
 import os
 from typing import List
 from pydantic_settings import BaseSettings
-from pydantic import Field, SecretStr
+import re
+from pydantic import Field, SecretStr, field_validator
 
 
 class Settings(BaseSettings):
@@ -50,7 +51,7 @@ class Settings(BaseSettings):
         description="ElevenLabs API key (masked in logs and errors)"
     )
     ELEVENLABS_VOICE_ID: str = Field(
-        default="G17SuINrv2H9FC6nvetn",
+        default="EkK5I93UQWFDigLMpZcX",
         description="Default narrator voice ID for MVP"
     )
     ELEVENLABS_MAX_PARALLEL_REQUESTS: int = Field(
@@ -79,6 +80,25 @@ class Settings(BaseSettings):
         default=30_000,
         description="Max characters sent to TTS per chapter (caps credit spend; real chapters are under 10k). 0 disables"
     )
+
+    # Character voices (per-speaker ElevenLabs voices; off by default, narrator voice otherwise)
+    CHARACTER_VOICES_ENABLED: bool = Field(
+        default=False,
+        description="Voice each spoken line by speaker type; everything else keeps the narrator voice"
+    )
+    VOICE_ADULT_FEMALE: str = Field(default="", description="ElevenLabs voice ID for adult female speakers")
+    VOICE_ADULT_MALE: str = Field(default="", description="ElevenLabs voice ID for adult male speakers")
+    VOICE_CHILD_MALE: str = Field(default="", description="ElevenLabs voice ID for male child speakers")
+    VOICE_CHILD_FEMALE: str = Field(default="", description="ElevenLabs voice ID for female child speakers")
+
+    @field_validator("VOICE_ADULT_FEMALE", "VOICE_ADULT_MALE", "VOICE_CHILD_MALE", "VOICE_CHILD_FEMALE")
+    @classmethod
+    def _validate_voice_id(cls, v: str) -> str:
+        v = (v or "").strip()
+        # Same pattern as services.tts.VOICE_ID_PATTERN (duplicated to avoid an import cycle)
+        if v and not re.match(r"^[A-Za-z0-9]{1,64}$", v):
+            raise ValueError("voice ID must be 1-64 alphanumeric characters or empty")
+        return v
 
     # Sound effects (generated with ElevenLabs sound-generation; off by default)
     SFX_ENABLED: bool = Field(
@@ -158,6 +178,10 @@ class Settings(BaseSettings):
         default=10, ge=0, le=50,
         description="Max LLM calls per chapter request (cost cap)"
     )
+    LLM_MAX_SPEAKER_CALLS_PER_REQUEST: int = Field(
+        default=15, ge=0, le=30,
+        description="Max LLM calls per chapter for character-voice speaker labelling (0 = none)"
+    )
     LLM_MAX_ITEMS_PER_CALL: int = Field(
         default=40, ge=1, le=200,
         description="Max text items sent in one LLM call"
@@ -171,6 +195,10 @@ class Settings(BaseSettings):
     AUDIO_PAUSE_DURATION_MS: int = Field(
         default=700,
         description="Pause duration between text bubbles in milliseconds"
+    )
+    AUDIO_DYNAMIC_PAUSES_ENABLED: bool = Field(
+        default=False,
+        description="Scale the pause before each bubble (short/normal/long) from layout gaps and LLM hints"
     )
     AUDIO_OUTPUT_FORMAT: str = Field(
         default="mp3",
@@ -229,6 +257,10 @@ class Settings(BaseSettings):
     TTS_AUDIO_TAGS: bool = Field(
         default=True,
         description="Turn sound words (SOB, GIGGLE, SIGH...) into audio tags like [crying] on nearby dialogue"
+    )
+    TTS_NEIGHBOUR_CONTEXT: bool = Field(
+        default=True,
+        description="Send the neighbouring lines to ElevenLabs as unspoken context so delivery flows between lines"
     )
 
     IMPACT_VOICE_MAX_PER_CHAPTER: int = Field(

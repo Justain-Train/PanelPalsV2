@@ -415,7 +415,9 @@ class BubbleContinuationDetector:
                                 ocr_results=merged_ocr,
                                 reading_order=prev_bubble.reading_order,
                                 panel_id=curr_bubble.panel_id,
-                                audio_tags=merge_tags(prev_bubble.audio_tags, curr_bubble.audio_tags)
+                                audio_tags=merge_tags(prev_bubble.audio_tags, curr_bubble.audio_tags),
+                                # The merged line keeps the first bubble's speaker
+                                speaker=prev_bubble.speaker
                             )
                             
                             # Mark this current bubble as merged

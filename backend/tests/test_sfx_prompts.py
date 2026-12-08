@@ -143,7 +143,7 @@ class TestVocal:
         assert un == [sigh]
         lines = audio_tags.tag_only_lines(un)
         assert len(lines) == 1 and lines[0].text == "" and lines[0].audio_tags == ["[sighs]"]
-        assert proc.apply_tags(proc.preprocess_text(lines[0].text), lines[0].audio_tags) == "[sighs]"
+        assert proc.apply_tags(proc.preprocess_text(lines[0].text), lines[0].audio_tags) == "[sighs] ..."
         assert sigh.text == "SIGH..."  # original untouched
 
     def test_repeats_one_tag(self):
@@ -255,3 +255,24 @@ class TestSanitizeSafety:
 
     def test_all_unsafe_prompt_becomes_none(self):
         assert sanitize_prompt("../../\n中文") is None
+
+
+class TestTagOnlyLinesElevenLabsSafe:
+    """ElevenLabs rejects tag-only text, so sounds get '...' and delivery-only lines are dropped."""
+
+    def test_sound_tag_only_gets_ellipsis(self):
+        assert audio_tags.apply_tags("", ["[sighs]"]) == "[sighs] ..."
+        assert audio_tags.apply_tags("", ["[shouting]", "[sighs]", "[yawns]"]) == "[sighs] [yawns] ..."
+
+    def test_delivery_only_dropped(self):
+        assert audio_tags.apply_tags("", ["[shouting]"]) == ""
+
+    def test_text_lines_unchanged(self):
+        assert audio_tags.apply_tags("Hello", ["[whispers]"]) == "[whispers] Hello"
+        assert audio_tags.apply_tags("Fine.", ["[sighs]"]) == "[sighs] Fine."
+
+    def test_llm_delivery_tag_unattached_makes_no_line(self):
+        b = _box("PHEW")
+        assert audio_tags.tag_only_lines([b], {id(b): ["[shouting]"]}) == []
+        line, = audio_tags.tag_only_lines([b], {id(b): ["[shouting]", "[gasps]"]})
+        assert line.audio_tags == ["[gasps]"]

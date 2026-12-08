@@ -144,6 +144,12 @@ Prompts are neutral (the word and loudness only, no story context). A possible f
 
 When LLM routing is on, the LLM picks short, punchy impact words (BAM, POW, CRASH, PEWW) and the narrator says each as its own short line, e.g. "[shouting] Bam!" (the tag needs `TTS_AUDIO_TAGS=true`). The word must appear in the box's OCR text; stretched letters are shortened (BAAAM becomes BAAM). Ambient or soft sounds stay silent. `IMPACT_VOICE_MAX_PER_CHAPTER` (default 15, `0` = off) caps how many are voiced. Without the LLM nothing changes. Generated sound-effect clips are still off by default (`SFX_ENABLED=false`); a voiced word never also gets a clip.
 
+## Character voices
+
+With `CHARACTER_VOICES_ENABLED=true`, each spoken line is voiced by speaker type; narration, captions, impact words and anything unclear stay with the narrator. It needs LLM routing (`LLM_ROUTING_ENABLED=true` and an Anthropic key). The LLM sees each panel with its dialogue boxes outlined and numbered and says who speaks each one (`adult_female`, `adult_male`, `child_male`, `child_female`, `narrator`, `unknown`) from the bubble tail and nearest character. An `unknown` line (including a lone sigh) takes the previous line's character voice when it is in the same or an adjacent panel; otherwise it goes to the narrator.
+
+Settings: `VOICE_ADULT_FEMALE`, `VOICE_ADULT_MALE`, `VOICE_CHILD_MALE`, `VOICE_CHILD_FEMALE` (ElevenLabs voice IDs; child voices are optional and fall back to the adult voice of the same gender; if that is empty too, the narrator voice is used) and `LLM_MAX_SPEAKER_CALLS_PER_REQUEST` (default 15, `0` = no labelling; each call covers up to 8 panels and 30 boxes). Tip: add voices to your ElevenLabs voice library first, then copy their IDs. Extra cost is roughly $0.05–0.08 per chapter. If labelling fails or times out, everything is read by the narrator.
+
 ## Security
 
 - **API keys**: `X-API-Key` checked against `API_KEYS` (JSON list, e.g. `["key1","key2"]`) with a constant-time comparison. With no keys and `DEBUG=false` the endpoint returns 503 instead of running open. Generate keys with `openssl rand -hex 32`.

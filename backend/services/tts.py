@@ -36,6 +36,8 @@ ELEVENLABS_TTS_URL = "https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?out
 VOICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9]{1,64}$")
 MAX_TEXT_CHARS_PER_LINE = 2000
 MAX_ERROR_BODY_BYTES = 64_000
+MAX_NEIGHBOUR_CONTEXT_CHARS = 300
+_AUDIO_TAG_PATTERN = re.compile(r"\[[^\]]*\]")
 
 
 def is_mp3(data: bytes) -> bool:
@@ -69,7 +71,26 @@ def _raise_api_error(response: requests.Response) -> None:
     raise APIError(message, status)
 
 
-def generate(text: str, voice: Voice, model: str, api_key: str) -> bytes:
+def _clean_context(text: Optional[str], keep_end: bool) -> Optional[str]:
+    """Strip [audio tags] and "..."-only leftovers; cap length. None when empty."""
+    if not text:
+        return None
+    cleaned = " ".join(_AUDIO_TAG_PATTERN.sub(" ", text).split())
+    if not re.sub(r"[.\u2026\s]", "", cleaned):
+        return None
+    if len(cleaned) > MAX_NEIGHBOUR_CONTEXT_CHARS:
+        cleaned = cleaned[-MAX_NEIGHBOUR_CONTEXT_CHARS:] if keep_end else cleaned[:MAX_NEIGHBOUR_CONTEXT_CHARS]
+    return cleaned
+
+
+def generate(
+    text: str,
+    voice: Voice,
+    model: str,
+    api_key: str,
+    previous_text: Optional[str] = None,
+    next_text: Optional[str] = None,
+) -> bytes:
     """
     Call ElevenLabs text-to-speech and return MP3 bytes.
 
@@ -88,6 +109,10 @@ def generate(text: str, voice: Voice, model: str, api_key: str) -> bytes:
         "model_id": model,
         "voice_settings": voice.settings.model_dump() if voice.settings else None,
     }
+    if previous_text:
+        payload["previous_text"] = previous_text
+    if next_text:
+        payload["next_text"] = next_text
     with requests.post(
         ELEVENLABS_TTS_URL.format(voice_id=voice.voice_id),
         headers={"xi-api-key": api_key, "Accept": "audio/mpeg"},
@@ -163,6 +188,7 @@ class TTSResult:
     optional: bool = False  # e.g. sound effects: skipped, not fatal, if they can't be decoded
     overlays: tuple = ()  # Overlay / (mp3_bytes, intensity) entries mixed around this line by the stitcher
     intensity: str = "normal"  # loudness tier for standalone optional (SFX) clips
+    pause_before_ms: Optional[int] = None  # silence before this clip; None = stitcher default
     
     def __post_init__(self):
         """Validate audio bytes."""
@@ -205,7 +231,9 @@ class ElevenLabsTTSService:
         self,
         text: str,
         voice_id: Optional[str] = None,
-        reading_order: int = 1
+        reading_order: int = 1,
+        previous_text: Optional[str] = None,
+        next_text: Optional[str] = None
     ) -> TTSResult:
         """
         Generate speech from text (synchronous).
@@ -216,6 +244,8 @@ class ElevenLabsTTSService:
             text: Text to convert to speech
             voice_id: Voice ID (defaults to instance voice_id)
             reading_order: Reading order position
+            previous_text: Unspoken context from the line before (continuity)
+            next_text: Unspoken context from the line after (continuity)
             
         Returns:
             TTSResult with audio bytes
@@ -238,17 +268,23 @@ class ElevenLabsTTSService:
         
         try:
             # Generate audio using ElevenLabs
+            context = {}
+            if previous_text:
+                context["previous_text"] = previous_text
+            if next_text:
+                context["next_text"] = next_text
             audio_bytes = generate(
                 text=text,
                 voice=Voice(
-                    voice_id="NNl6r8mD7vthiJatiJt1",
+                    voice_id=voice_id,
                     settings=VoiceSettings(
                         stability=0.5,
                         similarity_boost=0.75
                     )
                 ),
                 model="eleven_v4_turbo",
-                api_key=self.api_key
+                api_key=self.api_key,
+                **context
             )
             
             # Convert generator to bytes if needed
@@ -273,7 +309,9 @@ class ElevenLabsTTSService:
         text: str,
         voice_id: Optional[str] = None,
         reading_order: int = 1,
-        executor: Optional[ThreadPoolExecutor] = None
+        executor: Optional[ThreadPoolExecutor] = None,
+        previous_text: Optional[str] = None,
+        next_text: Optional[str] = None
     ) -> TTSResult:
         """
         Generate speech asynchronously (for parallel processing).
@@ -284,6 +322,8 @@ class ElevenLabsTTSService:
             reading_order: Reading order position
             executor: Thread pool to run the blocking SDK call in. Defaults to
                 asyncio's shared pool, which only has min(32, CPUs + 4) threads.
+            previous_text: Unspoken context from the line before
+            next_text: Unspoken context from the line after
 
         Returns:
             TTSResult with audio bytes
@@ -294,7 +334,9 @@ class ElevenLabsTTSService:
             self.generate_speech,
             text,
             voice_id,
-            reading_order
+            reading_order,
+            previous_text,
+            next_text
         )
 
     async def generate_speech_batch(
@@ -302,7 +344,8 @@ class ElevenLabsTTSService:
         texts: List[str],
         voice_id: Optional[str] = None,
         max_parallel: Optional[int] = None,
-        limiter: Optional[asyncio.Semaphore] = None
+        limiter: Optional[asyncio.Semaphore] = None,
+        voice_ids: Optional[List[Optional[str]]] = None
     ) -> List[TTSResult]:
         """
         Generate speech for multiple texts in parallel.
@@ -315,6 +358,7 @@ class ElevenLabsTTSService:
             voice_id: Voice ID (defaults to instance voice_id)
             max_parallel: Parallel request limit (defaults to the setting)
             limiter: Shared semaphore replacing the internal one
+            voice_ids: Optional per-line voices (None entry = voice_id)
 
         Returns:
             List of TTSResult objects in reading order (failed clips omitted;
@@ -323,7 +367,9 @@ class ElevenLabsTTSService:
         Raises:
             ValueError: If TTS not configured
         """
-        results, _ = await self.generate_speech_batch_detailed(texts, voice_id, max_parallel, limiter)
+        results, _ = await self.generate_speech_batch_detailed(
+            texts, voice_id, max_parallel, limiter, voice_ids
+        )
         return results
 
     async def generate_speech_batch_detailed(
@@ -331,7 +377,8 @@ class ElevenLabsTTSService:
         texts: List[str],
         voice_id: Optional[str] = None,
         max_parallel: Optional[int] = None,
-        limiter: Optional[asyncio.Semaphore] = None
+        limiter: Optional[asyncio.Semaphore] = None,
+        voice_ids: Optional[List[Optional[str]]] = None
     ) -> Tuple[List[TTSResult], List[int]]:
         """
         Generate speech for multiple texts in parallel, with retries.
@@ -347,19 +394,38 @@ class ElevenLabsTTSService:
             max_parallel: Parallel request limit (defaults to the setting)
             limiter: Shared semaphore; when given it replaces the internal
                 one and max_parallel only sizes the thread pool
+            voice_ids: Optional per-line voices, same length as texts; a None
+                or invalid entry uses voice_id
 
         Returns:
             (results in reading order, 1-based reading orders that still
             failed after retries)
 
         Raises:
-            ValueError: If TTS not configured
+            ValueError: If TTS not configured or voice_ids length differs from texts
         """
         if not self.api_key or not self.voice_id:
             raise ValueError("ElevenLabs API not configured")
 
+        if voice_ids is not None and len(voice_ids) != len(texts):
+            raise ValueError(
+                f"voice_ids length ({len(voice_ids)}) does not match texts length ({len(texts)})"
+            )
+
         if not texts:
             return [], []
+
+        batch_voice = voice_id or self.voice_id
+        line_voices: List[str] = []
+        for idx in range(len(texts)):
+            vid = voice_ids[idx] if voice_ids is not None else None
+            if vid is None:
+                line_voices.append(batch_voice)
+            elif VOICE_ID_PATTERN.match(vid):
+                line_voices.append(vid)
+            else:
+                logger.warning(f"Invalid voice id for line {idx + 1}; using batch voice")
+                line_voices.append(batch_voice)
 
         max_parallel = max(1, settings.ELEVENLABS_MAX_PARALLEL_REQUESTS if max_parallel is None else max_parallel)
         max_retries = max(0, settings.TTS_MAX_RETRIES)
@@ -367,6 +433,16 @@ class ElevenLabsTTSService:
             f"Generating speech for {len(texts)} text bubbles, "
             f"{max_parallel} in parallel, up to {max_retries} retries each"
         )
+
+        use_context = settings.TTS_NEIGHBOUR_CONTEXT
+        previous_texts: List[Optional[str]] = [None] * len(texts)
+        next_texts: List[Optional[str]] = [None] * len(texts)
+        if use_context:
+            for idx in range(len(texts)):
+                if idx > 0:
+                    previous_texts[idx] = _clean_context(texts[idx - 1], keep_end=True)
+                if idx + 1 < len(texts):
+                    next_texts[idx] = _clean_context(texts[idx + 1], keep_end=False)
 
         semaphore = limiter if limiter is not None else asyncio.Semaphore(max_parallel)
         concurrency_deadline = time.monotonic() + CONCURRENCY_RETRY_WINDOW_SECONDS
@@ -377,7 +453,14 @@ class ElevenLabsTTSService:
             while True:
                 async with semaphore:
                     try:
-                        return await self.generate_speech_async(text, voice_id, order, executor)
+                        return await self.generate_speech_async(
+                            text,
+                            line_voices[order - 1],
+                            order,
+                            executor,
+                            previous_texts[order - 1],
+                            next_texts[order - 1],
+                        )
                     except Exception as e:
                         if not _is_retryable(e):
                             raise

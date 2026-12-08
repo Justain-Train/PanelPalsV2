@@ -598,7 +598,7 @@ class TestRouterVocalTags:
             assert _post().status_code == 200
         return [r.text for r in router_env.captured["results"]], router_env.sfx_cls
 
-    @pytest.mark.parametrize("sigh,expected", [("SIGH", "[sighs]"), ("SIGH SIGH...", "[sighs]"), ("YAWN", "[yawns]")])
+    @pytest.mark.parametrize("sigh,expected", [("SIGH", "[sighs] ..."), ("SIGH SIGH...", "[sighs] ..."), ("YAWN", "[yawns] ...")])
     def test_lone_vocal_is_tag_only_in_reading_position(self, router_env, sigh, expected):
         texts, sfx_cls = self._run(router_env, [("Hello there", 10), (sigh, 700), ("Good bye", 1500)])
         assert texts == ["Hello there", expected, "Good bye"]
