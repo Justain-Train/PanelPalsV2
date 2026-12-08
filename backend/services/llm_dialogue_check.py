@@ -4,6 +4,7 @@ LLM second opinion on dialogue/background decisions, plus text cleanup.
 Sent: every dialogue bubble (for cleanup), uncertain-band items, and
 number/punctuation-only items. Labels apply only to band and number-only items.
 Cleanups are validated (no added/duplicated words; reorders only reuse the text's own words) before use.
+Exception: one copy of a bare word (no punctuation) OCR repeated right next to itself may be dropped.
 Best-effort: any failure keeps the classifier's decision and original text.
 Comic text is data; never log it above DEBUG.
 """
@@ -39,6 +40,7 @@ cleaned_text: the text as it should be read aloud. Return cleaned_text ONLY if y
 - Remove stray OCR fragments that are not part of the speech: page numbers, watermarks, site names, lone letters or symbols (such as a leading "XXX" or a trailing "500").
 - Fix obvious misread letters inside words only.
 - Reorder words ONLY when they are clearly out of order (OCR scrambled the line order) and the text does not make sense as read. Then use only the text's own words, each at most once, to form the sensible sentence.
+- You may remove a word that OCR duplicated right next to itself (e.g. "I I want" -> "I want"), but keep intentional repetition such as stutters or emphasis ("No, no, no!", "Wait... wait!").
 - Never add, rephrase, or duplicate words. Never add words that are not in the text.
 - If nothing needs fixing, omit cleaned_text. If nothing in the text should be read, return an empty string.
 
@@ -92,10 +94,10 @@ def _token_matches(orig: str, new: str) -> bool:
 
 
 def _is_junk_token(tok: str) -> bool:
-    """No letters, or a lone single character other than "I"/"A"."""
+    """No letters, or a lone single character other than "I"/"A" (any case)."""
     if not any(c.isalpha() for c in tok):
         return True
-    return len(tok) == 1 and tok not in ("I", "A")
+    return len(tok) == 1 and tok.upper() not in ("I", "A")
 
 
 _NEGATIONS = frozenset({
@@ -122,9 +124,34 @@ def _is_deletable(tok: str) -> bool:
     return w not in _NEGATIONS and w not in EXTENDED_DICTIONARY
 
 
+def _is_bare(tok: str) -> bool:
+    """Word with no punctuation (apostrophes allowed)."""
+    return tok.replace("'", "").replace("’", "").isalnum()
+
+
+def _is_dup_drop(tokens: List[str], kept: set, k: int) -> bool:
+    """Dropped token k is a bare-word (no punctuation) adjacent exact repeat
+    (non-negation, case-insensitive) of a kept token."""
+    if not _is_bare(tokens[k]):
+        return False
+    w = tokens[k].lower()
+    if w in _NEGATIONS or _norm_word(w) in _NEGATIONS:
+        return False
+    for step in (-1, 1):
+        j = k + step
+        while 0 <= j < len(tokens) and _is_bare(tokens[j]) and tokens[j].lower() == w:
+            if j in kept:
+                return True
+            j += step
+    return False
+
+
 def validate_cleanup(orig: str, cleaned: str) -> Optional[str]:
     """
     Accept a cleanup only if it adds nothing and drops no real words.
+    Exception: a bare word (no punctuation) repeated right next to itself (not a
+    negation) may lose
+    copies as long as at least one copy of the run is kept.
 
     First try in order: each cleaned token (whitespace split) must match a later
     orig token, in order, identically or with a small character fix (<=1 edit if
@@ -173,30 +200,37 @@ def _validate_reordered(orig: str, cleaned: str) -> bool:
             _is_negation(orig_tokens[k]) or _is_negation(new_tokens[n])
         ):
             return False
-    return all(_is_deletable(t) for k, t in enumerate(orig_tokens) if not used[k])
+    kept = {k for k in range(len(orig_tokens)) if used[k]}
+    return all(
+        _is_deletable(t) or _is_dup_drop(orig_tokens, kept, k)
+        for k, t in enumerate(orig_tokens)
+        if not used[k]
+    )
 
 
 def _validate_in_order(orig: str, cleaned: str) -> bool:
     """In-order subsequence check (see validate_cleanup)."""
     orig_tokens = orig.split()
     pos = 0
-    deleted = []  # every orig token dropped by the cleanup
+    kept = set()  # orig indices kept by the cleanup
     for n, tok in enumerate(cleaned.split()):
-        start = pos
         while pos < len(orig_tokens) and not _token_matches(orig_tokens[pos], tok):
             pos += 1
         if pos >= len(orig_tokens):
             return False
-        deleted.extend(orig_tokens[start:pos])
         # A character fix must never flip polarity (not -> now, can't -> can)
         if _norm_word(orig_tokens[pos]) != _norm_word(tok) and (
             _is_negation(orig_tokens[pos]) or _is_negation(tok)
         ):
             return False
+        kept.add(pos)
         pos += 1
-    deleted.extend(orig_tokens[pos:])
-    # Only junk or non-dictionary fragments may be dropped; never real words
-    return all(_is_deletable(t) for t in deleted)
+    # Only junk, non-dictionary fragments or adjacent repeats may be dropped
+    return all(
+        _is_deletable(t) or _is_dup_drop(orig_tokens, kept, k)
+        for k, t in enumerate(orig_tokens)
+        if k not in kept
+    )
 
 
 def _is_sent(i: Dict[str, Any]) -> bool:

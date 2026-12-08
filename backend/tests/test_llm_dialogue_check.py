@@ -119,6 +119,8 @@ def test_info_logs_exclude_text(parse, caplog):
     ("I am NOT going", "I am going", None),  # interior real word deleted
     ("HELLO 3 THERE", "HELLO THERE", "HELLO THERE"),  # interior number is junk
     ("HELLO x THERE", "HELLO THERE", "HELLO THERE"),  # lone char is junk
+    ("I .... i want", "I want", None),
+    ("HELLO i THERE", "HELLO THERE", None),
     ("HELLO A THERE", "HELLO THERE", None),
     ("HELLO I THERE", "HELLO THERE", None),
     ("XXX HELLO THERE", "HELLO THERE", "HELLO THERE"),
@@ -154,6 +156,17 @@ def test_info_logs_exclude_text(parse, caplog):
     ("one two three", "three two one four", None),  # reorder adding a word
     ("he did not kill her, I did", "I did not kill her, he did", None),  # negation moves clause
     ("red green blue", "blue green red", "blue green red"),  # negation-free reorder ok
+    ("I I want it", "I want it", "I want it"),  # adjacent repeat dropped
+    ("the the the cat", "the cat", "the cat"),
+    ("I... I want", "I want", None),  # punctuated stutter kept
+    ("Help! Help!", "Help!", None),  # emphasis kept
+    ("I I want", "want", None),  # whole run dropped
+    ("I want", "want", None),
+    ("not not go", "not go", None),  # negation repeat kept
+    ("No no go", "No go", None),
+    ("I want I want", "I want", None),  # phrase repeat, not single word
+    ("THINK HELLO THINK", "HELLO THINK", None),  # non-adjacent
+    ("the the cat sat", "sat the cat", "sat the cat"),  # reorder path
 ])
 def test_validate_cleanup_table(orig, cleaned, expected):
     assert ldc.validate_cleanup(orig, cleaned) == expected
