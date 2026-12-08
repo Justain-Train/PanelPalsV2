@@ -98,3 +98,40 @@ class TestPerClipPauses:
         mid_gap = CLIP_MS + 700  # inside the 1500ms gap: only the bed is audible
         assert seg[mid_gap:mid_gap + 300].dBFS > -80
         assert seg[-200:].dBFS > -80 or len(seg) > 0
+
+
+@pytest.mark.unit
+class TestStitchTimeline:
+    TOL = 60
+
+    def _tl(self, clips, **kw):
+        return AudioStitcher(pause_duration_ms=DEFAULT).stitch_with_timeline(clips, **kw)
+
+    def test_offsets_follow_pauses_and_clip_lengths(self):
+        _, ms, tl = self._tl([_clip(1), _clip(2, 700), _clip(3, 0)])
+        assert len(tl) == 3
+        s0, e0 = tl[0]
+        s1, e1 = tl[1]
+        s2, e2 = tl[2]
+        assert abs(s0) <= self.TOL
+        for s, e in tl:
+            assert abs((e - s) - CLIP_MS) <= self.TOL
+        assert abs((s1 - e0) - 700) <= self.TOL
+        assert abs((s2 - e1) - 0) <= self.TOL
+        assert ms >= e2 - 1
+
+    def test_unsorted_input_yields_sorted_timeline(self):
+        _, _, tl = self._tl([_clip(3), _clip(1), _clip(2)])
+        starts = [t[0] for t in tl]
+        assert starts == sorted(starts)
+        assert all(tl[i][1] <= tl[i + 1][0] for i in range(2))
+
+    def test_delegate_matches_timeline_output(self):
+        clips = [_clip(1), _clip(2, 300)]
+        out_a, ms_a = _stitch(clips)
+        out_b, ms_b, _ = self._tl(clips)
+        assert (out_a, ms_a) == (out_b, ms_b)
+
+    def test_empty_raises(self):
+        with pytest.raises(ValueError):
+            self._tl([])

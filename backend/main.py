@@ -36,7 +36,8 @@ app.add_middleware(
     allow_origins=settings.ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["POST", "GET"],
-    allow_headers=["Content-Type", "Authorization"],
+    allow_headers=["Content-Type", "Authorization", "X-API-Key"],
+    expose_headers=["X-Chapter-ID", "X-Bubble-Count", "X-Duration-MS", "X-Format", "X-Missing-Lines"],
 )
 
 # Include routers
