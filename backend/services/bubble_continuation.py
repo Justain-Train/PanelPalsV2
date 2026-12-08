@@ -375,6 +375,9 @@ class BubbleContinuationDetector:
                             logger.info(f"    Curr bubble[{curr_idx}] already merged, skipping")
                             continue
                         
+                        if getattr(curr_bubble, "standalone", False) or getattr(prev_bubble, "standalone", False):
+                            continue
+
                         # Prevent cross-panel merging if panels are not adjacent
                         if prev_bubble.panel_id >= 0 and curr_bubble.panel_id >= 0:
                             panel_distance = abs(curr_bubble.panel_id - prev_bubble.panel_id)
@@ -412,7 +415,9 @@ class BubbleContinuationDetector:
                                 ocr_results=merged_ocr,
                                 reading_order=prev_bubble.reading_order,
                                 panel_id=curr_bubble.panel_id,
-                                audio_tags=merge_tags(prev_bubble.audio_tags, curr_bubble.audio_tags)
+                                audio_tags=merge_tags(prev_bubble.audio_tags, curr_bubble.audio_tags),
+                                # The merged line keeps the first bubble's speaker
+                                speaker=prev_bubble.speaker
                             )
                             
                             # Mark this current bubble as merged

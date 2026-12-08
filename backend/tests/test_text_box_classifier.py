@@ -1057,3 +1057,62 @@ class TestMLCollectionSetting:
     def test_config_default_is_off(self):
         from backend.config import Settings
         assert Settings.model_fields["ML_COLLECT_DATA"].default is False
+
+
+# ---------------------------------------------------------------------------
+# split_text_bubbles(return_probs=True)
+
+class WordCountProbModel(FixedProbModel):
+    """P(dialogue) = word_count / 20, so each bubble gets a distinct probability."""
+
+    def predict_proba(self, X):
+        wc = np.asarray(X)[:, MODEL_FEATURES.index("feature_word_count")].astype(float)
+        p = np.clip(wc / 20.0, 0.0, 1.0)
+        self.last_X = np.asarray(X)
+        return np.stack([1 - p, p], axis=1)
+
+
+def make_bubble(text, top):
+    from backend.services.text_grouping import TextBubble
+    ocr = create_ocr_result(text, left=100, top=top, width=300, height=60)
+    return TextBubble(text=text, bounding_box=ocr.bounding_box, ocr_results=[ocr])
+
+
+@pytest.mark.unit
+class TestSplitReturnProbs:
+
+    def _bubbles(self):
+        return [
+            make_bubble("Where are you going right now?", 100),
+            make_bubble("Stop", 400),
+            make_bubble("I told you not to come here again, did I not?", 700),
+        ]
+
+    def test_probs_in_input_order_match_model(self, tmp_path):
+        model = WordCountProbModel(0.0)
+        clf = TextBoxClassifier(mode="model", model_path=save_model(tmp_path, model), model_threshold=0.0)
+        bubbles = self._bubbles()
+        dlg, bg, probs = clf.split_text_bubbles(bubbles, 1400, 2000, return_probs=True)
+        assert len(probs) == len(bubbles)
+        # Probabilities are exactly what the model returned, row for row
+        expected = (clf.model.last_X[:, MODEL_FEATURES.index("feature_word_count")] / 20.0).tolist()
+        assert probs == pytest.approx(expected)
+        assert len(set(probs)) > 1  # distinct values, so order is actually checked
+        assert len(dlg) + len(bg) == len(bubbles)
+
+    def test_default_return_shape_unchanged(self):
+        clf = TextBoxClassifier(mode="heuristic")
+        result = clf.split_text_bubbles(self._bubbles(), 1400, 2000)
+        assert isinstance(result, tuple) and len(result) == 2
+
+    def test_probs_none_without_model(self):
+        clf = TextBoxClassifier(mode="heuristic")
+        assert clf.model is None
+        bubbles = self._bubbles()
+        _, _, probs = clf.split_text_bubbles(bubbles, 1400, 2000, return_probs=True)
+        assert probs == [None] * len(bubbles)
+
+    def test_empty_input(self):
+        clf = TextBoxClassifier(mode="heuristic")
+        assert clf.split_text_bubbles([], 1400, 2000, return_probs=True) == ([], [], [])
+        assert clf.split_text_bubbles([], 1400, 2000) == ([], [])

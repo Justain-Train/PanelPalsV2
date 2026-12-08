@@ -203,7 +203,8 @@ class TextBoxClassifier:
         def to_float(value) -> float:
             if value is None:
                 return 0.0
-            return float(value)  # bool → 1.0/0.0
+            out = float(value)  # bool → 1.0/0.0
+            return 0.0 if out != out else out  # NaN → 0.0, like training's fillna(0)
 
         rows = [
             [to_float(features.get(name[len("feature_"):])) for name in self.model_feature_names]
@@ -707,8 +708,9 @@ class TextBoxClassifier:
         bubbles: List["TextBubble"],
         image_width: int,
         image_height: int,
-        image=None
-    ) -> Tuple[List["TextBubble"], List["TextBubble"]]:
+        image=None,
+        return_probs: bool = False
+    ):
         """
         Classify text bubbles into dialogue/narration and background.
 
@@ -716,10 +718,12 @@ class TextBoxClassifier:
         callers can use them (e.g. sound words like SOB become audio tags).
 
         Returns:
-            (dialogue bubbles, background bubbles), each in original order
+            (dialogue bubbles, background bubbles), each in original order.
+            With return_probs=True, a third item: per-input-bubble
+            P(dialogue) (None when no model is loaded).
         """
         if not bubbles:
-            return [], []
+            return ([], [], []) if return_probs else ([], [])
         
         image_area = image_width * image_height
         
@@ -753,9 +757,11 @@ class TextBoxClassifier:
 
         filtered_bubbles = []
         background_bubbles = []
+        probs: List[Optional[float]] = []
         for bubble, features, (score, prob, is_text_box) in zip(
             bubbles, all_features, self._decide(all_features)
         ):
+            probs.append(prob)
             # Collect ML training data (always enabled). `score` stays the
             # heuristic score so collected data keeps a formula baseline.
             if self.collect_ml_data and self.ml_data_collector:
@@ -789,5 +795,7 @@ class TextBoxClassifier:
 
         )
 
+        if return_probs:
+            return filtered_bubbles, background_bubbles, probs
         return filtered_bubbles, background_bubbles
 

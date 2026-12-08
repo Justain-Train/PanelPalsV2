@@ -13,6 +13,7 @@ project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
 import pytest
+from pydantic import SecretStr
 from fastapi.testclient import TestClient
 from unittest.mock import Mock, MagicMock
 
@@ -29,6 +30,13 @@ def no_request_limits():
     yield
     app.dependency_overrides.pop(enforce_request_limits, None)
     rate_limiter.reset()
+
+
+@pytest.fixture(autouse=True)
+def no_real_anthropic_key(monkeypatch):
+    """settings is loaded from the real .env at import; blank the LLM key so tests never go paid."""
+    from backend.config import settings
+    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", SecretStr(""))
 
 
 @pytest.fixture

@@ -80,3 +80,6 @@ backend/ml/ml_data/
 
 # Downloaded panels
 screenshots/
+
+# Generated sound-effect cache
+.cache/

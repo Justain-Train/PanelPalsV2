@@ -923,7 +923,7 @@ def test_process_chapter_no_missing_lines_header_when_complete(
     mock_get_ocr.return_value.detect_text_batch = Mock(return_value=mock_ocr_results)
     mock_get_grouper.return_value.group_into_bubbles.return_value = mock_text_bubbles
 
-    async def all_lines(texts, voice_id=None):
+    async def all_lines(texts, voice_id=None, **kwargs):
         return [TTSResult(text=t, audio_bytes=b"mp3", reading_order=i + 1, voice_id="v")
                 for i, t in enumerate(texts)]
     mock_get_tts.return_value.generate_speech_batch = all_lines

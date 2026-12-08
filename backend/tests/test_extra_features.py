@@ -213,3 +213,20 @@ def test_collector_records_real_box_position():
     collector.collect_sample(text="HI .", features={}, score=0.9, bbox=box(120, 340, 50, 20))
     sample = collector.samples[-1]
     assert (sample["bbox_x"], sample["bbox_y"]) == (120, 340)
+
+
+@pytest.mark.unit
+def test_model_input_maps_nan_to_zero(heuristic_classifier):
+    captured = {}
+
+    class FakeModel:
+        def predict_proba(self, X):
+            captured["X"] = X.copy()
+            return np.array([[0.3, 0.7]] * len(X))
+
+    clf = heuristic_classifier
+    clf.model = FakeModel()
+    clf.model_feature_names = ["feature_a", "feature_b", "feature_c"]
+    probs = clf._model_probabilities([{"a": float("nan"), "b": 2.0}])
+    assert probs == [pytest.approx(0.7)]
+    assert captured["X"].iloc[0].tolist() == [0.0, 2.0, 0.0]

@@ -121,6 +121,35 @@ All settings are in `backend/config.py` and documented in `.env.example`. The mo
 | `TTS_MAX_AUDIO_BYTES` / `OCR_MAX_WORDS_PER_IMAGE` | `3000000` / `3000` | Caps on provider responses |
 | `ML_COLLECT_DATA` | `false` | Save classified bubbles to `backend/ml/ml_data/raw` during requests |
 
+## Sound effects (experimental)
+
+Off by default. With `SFX_ENABLED=true`, physical sound words (BANG, KNOCK, CRASH...) become short ElevenLabs-generated clips mixed into the chapter audio. Each effect is overlaid *under* the next spoken line (not inserted as a gap), starting `OVERLAY_LEAD_MS` early; extra effects on one line are spaced `OVERLAY_SPACING_MS` apart and faded at the window end. Trailing effects with no later line are appended at the end. Clips are fetched in parallel with TTS; any failure just drops that effect and never fails the request.
+
+- **Loudness**: gain is relative to the line's speech level plus `SFX_OFFSET_DB` per intensity (soft -14, normal -8, loud -3 dB), capped at `SFX_PEAK_CEILING_DBFS`. Intensity comes from bubble size, stretched letters and `!`. Clips quieter than -60 dBFS are rejected as failed generations. These constants live in `backend/services/audio.py`.
+- **Edge words**: SFX words at the start or end of a spoken bubble ("DING YOU EARNED 18 RP", "BEEP SKILL LEVEL 1") are stripped from the dialogue and become cues placed just before/after that bubble's line (max 2 per edge). Mid-sentence words are never touched. A bubble that is only SFX words is dropped from speech.
+- **Known limitations**: when a bubble has both an emotion word and an SFX word, the order of the two is not preserved; a character name at a bubble's start ("BANG IS MY NAME") is stripped as an effect.
+
+| Variable | Default | Description |
+|---|---|---|
+| `SFX_ENABLED` | `false` | Master switch |
+| `SFX_CACHE_DIR` | `.cache/sfx` | Generated clips are cached here and reused across requests |
+| `SFX_VARIANTS_PER_WORD` | `3` | Cached variants per word; the same one is not played twice in a row |
+| `SFX_MAX_GENERATIONS_PER_REQUEST` | `8` | Cap on new (paid) generations per request; `0` = cache only |
+| `SFX_MAX_CLIPS_PER_CHAPTER` | `40` | Cap on effects mixed into one chapter |
+| `SFX_DURATION_SECONDS` | `1.0` | Length of each effect |
+
+Prompts are neutral (the word and loudness only, no story context). A possible follow-up is feeding panel context into the prompt.
+
+## Impact sounds
+
+When LLM routing is on, the LLM picks short, punchy impact words (BAM, POW, CRASH, PEWW) and the narrator says each as its own short line, e.g. "[shouting] Bam!" (the tag needs `TTS_AUDIO_TAGS=true`). The word must appear in the box's OCR text; stretched letters are shortened (BAAAM becomes BAAM). Ambient or soft sounds stay silent. `IMPACT_VOICE_MAX_PER_CHAPTER` (default 15, `0` = off) caps how many are voiced. Without the LLM nothing changes. Generated sound-effect clips are still off by default (`SFX_ENABLED=false`); a voiced word never also gets a clip.
+
+## Character voices
+
+With `CHARACTER_VOICES_ENABLED=true`, each spoken line is voiced by speaker type; narration, captions, impact words and anything unclear stay with the narrator. It needs LLM routing (`LLM_ROUTING_ENABLED=true` and an Anthropic key). The LLM sees each panel with its dialogue boxes outlined and numbered and says who speaks each one (`adult_female`, `adult_male`, `child_male`, `child_female`, `narrator`, `unknown`) from the bubble tail and nearest character. An `unknown` line (including a lone sigh) takes the previous line's character voice when it is in the same or an adjacent panel; otherwise it goes to the narrator.
+
+Settings: `VOICE_ADULT_FEMALE`, `VOICE_ADULT_MALE`, `VOICE_CHILD_MALE`, `VOICE_CHILD_FEMALE` (ElevenLabs voice IDs; child voices are optional and fall back to the adult voice of the same gender; if that is empty too, the narrator voice is used) and `LLM_MAX_SPEAKER_CALLS_PER_REQUEST` (default 15, `0` = no labelling; each call covers up to 8 panels and 30 boxes). Tip: add voices to your ElevenLabs voice library first, then copy their IDs. Extra cost is roughly $0.05–0.08 per chapter. If labelling fails or times out, everything is read by the narrator.
+
 ## Security
 
 - **API keys**: `X-API-Key` checked against `API_KEYS` (JSON list, e.g. `["key1","key2"]`) with a constant-time comparison. With no keys and `DEBUG=false` the endpoint returns 503 instead of running open. Generate keys with `openssl rand -hex 32`.
@@ -175,6 +204,27 @@ pytest --no-cov -m unit      # fast unit tests only
 
 `backend/tests/test_live_pipeline.py` and `test_multi_panel_pipeline.py` are scripts that call a running server (paid API calls); pytest skips them - run them directly.
 
+## Background ambience (experimental)
+
+Off by default. With `AMBIENCE_ENABLED=true`, quiet looping beds (rain, night, crowd, forest, room, wind, system) play under the narration of a scene. Panels are grouped into scenes by caption time markers, brightness jumps and fade/blank panels; keyword rules on captions and dialogue (plus detected sound words) pick one bed per scene. Beds are looped with a crossfade, faded in/out, set `AMBIENCE_OFFSET_DB` below the speech level and dipped `AMBIENCE_DUCK_DB` further while a line is spoken. No network calls happen during a request: beds come from a pre-built local library, and any failure just means no ambience.
+
+| Variable | Default | Description |
+|---|---|---|
+| `AMBIENCE_ENABLED` | `false` | Master switch |
+| `AMBIENCE_LIBRARY_DIR` | `.cache/ambience` | Directory of pre-built `<bed>_<n>.mp3` files |
+| `AMBIENCE_OFFSET_DB` | `-22` | Level vs narration (-40 to -10) |
+| `AMBIENCE_DUCK_DB` | `4` | Extra dip under speech (0 to 12) |
+
+**Building the library (one-off, you run it; it spends ElevenLabs credits):**
+
+1. Dry run, no network: `python -m backend.scripts.build_ambience_library` (prints the planned files and call count).
+2. Generate: `python -m backend.scripts.build_ambience_library --confirm`. Options: `--out`, `--variants` (1-5, default 3), `--seconds` (default 20), `--beds rain night`. Existing files are skipped, at most 30 calls per run, silent or invalid responses are not saved. The exit code is non-zero if any call failed.
+3. Set `AMBIENCE_ENABLED=true`.
+
+Silence is intentional: weak or conflicting keyword evidence, or a missing bed file, gives no ambience for that scene.
+
+Limitations: keyword rules only (no image understanding); the maximum clip length of the sound-generation API is not verified, so the script keeps clips to 22 seconds or less; loops of generated audio can be audible on long scenes.
+
 ## Project structure
 
 ```
@@ -188,11 +238,13 @@ backend/
 │   ├── text_grouping.py    # words → bubbles
 │   ├── text_box_classifier.py, language_features.py   # dialogue classifier + features
 │   ├── audio_tags.py       # sound words → audio tags
+│   ├── ambience.py, scenes.py                         # ambience beds + scene segmentation
 │   ├── bubble_continuation.py                         # page-break merging
 │   ├── text_preprocessing.py, tts.py, audio.py        # TTS text, ElevenLabs, stitching
 │   └── timing.py           # per-stage timings
 ├── ml/                     # data collection, combine/prepare/train
 │   └── ml_data/            # labelled training data (gitignored - contains webtoon text)
+├── scripts/                # build_ambience_library.py (one-off, paid)
 ├── utilities/              # download_episode.py (panel downloader), start_ml_collection.py
 └── tests/
 models/                     # trained classifier + metadata

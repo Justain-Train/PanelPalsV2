@@ -33,7 +33,7 @@ def bubble(text, left=100, top=100, width=200, height=60, panel_id=0, tags=None)
 @pytest.mark.parametrize("word, tag", [
     ("HAHAHA", "[laughs]"), ("AHAHA", "[laughs]"), ("BWAHAHA", "[laughs]"), ("HAHAHA!!", "[laughs]"),
     ("HEH", "[chuckles]"), ("HEHEHE", "[chuckles]"), ("GIGGLE", "[chuckles]"), ("snicker", "[chuckles]"),
-    ("SOB", "[crying]"), ("SNIFFLE", "[crying]"), ("HIC", "[crying]"),
+    ("SOB", "[crying]"), ("SNIFFLE", "[sniffles]"), ("HIC", "[crying]"),
     ("SIGH", "[sighs]"), ("HAA", "[sighs]"), ("HAAA...", "[sighs]"),
     ("GASP", "[gasps]"), ("WHISPER", "[whispers]"), ("MUTTER", "[whispers]"),
     ("SHOUT", "[shouting]"), ("GROAN", "[groans]"), ("TREMBLE", "[shivering]"),
@@ -78,7 +78,7 @@ def test_bubble_of_only_cues_becomes_empty():
 @pytest.mark.unit
 def test_inline_tags_capped_and_deduped():
     _, tags = extract_inline_cues("SOB SNIFFLE GASP WHY ME SIGH")
-    assert tags == ["[crying]", "[gasps]"]
+    assert tags == ["[crying]", "[sniffles]"]
 
 
 # bubble_cue_tags
@@ -138,7 +138,7 @@ def test_no_dialogue_in_panel_is_safe():
 @pytest.mark.unit
 def test_apply_tags():
     assert apply_tags("That was great!", ["[laughs]"]) == "[laughs] That was great!"
-    assert apply_tags("", ["[laughs]"]) == "[laughs]"
+    assert apply_tags("", ["[laughs]"]) == "[laughs] ..."
     assert apply_tags("Hi.", []) == "Hi."
     assert apply_tags("Hi.", ["[a]", "[b]", "[c]"]) == "[a] [b] Hi."
 
@@ -195,3 +195,10 @@ def test_default_tts_preprocessing_unchanged():
 def test_classification_preprocessing_unchanged():
     """The classifier's features must not change, or the trained model would no longer match."""
     assert TextPreprocessor().preprocess_for_classification("UGH ... I'M SO TIRED ...") == "ugh i'm so tired"
+
+
+def test_sniffle_is_its_own_sound_tag():
+    from backend.services.audio_tags import SOUND_TAGS, apply_tags
+    assert bubble_cue_tags("SNIFF SNIFF") == ["[sniffles]"]
+    assert "[sniffles]" in SOUND_TAGS
+    assert apply_tags("", ["[sniffles]"]) == "[sniffles] ..."

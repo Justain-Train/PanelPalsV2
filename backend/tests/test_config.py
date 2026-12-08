@@ -62,3 +62,24 @@ def test_rate_limit_settings():
     assert settings.RATE_LIMIT_PER_MINUTE > 0
     assert settings.MAX_IMAGES_PER_REQUEST > 0
     assert settings.MAX_IMAGE_SIZE_MB > 0
+
+
+def test_character_voice_settings_defaults_and_validation():
+    """Character voices are off with empty IDs by default; bad IDs are rejected."""
+    settings = Settings()
+    assert settings.CHARACTER_VOICES_ENABLED is False
+    assert settings.VOICE_ADULT_FEMALE == ""
+    assert Settings(VOICE_ADULT_MALE="abc123XYZ").VOICE_ADULT_MALE == "abc123XYZ"
+    assert Settings(VOICE_CHILD_MALE="").VOICE_CHILD_MALE == ""
+    with pytest.raises(ValueError):
+        Settings(VOICE_CHILD_FEMALE="bad id!")
+
+
+@pytest.mark.unit
+def test_dynamic_pauses_default_off():
+    assert Settings().AUDIO_DYNAMIC_PAUSES_ENABLED is False
+
+
+@pytest.mark.unit
+def test_tts_neighbour_context_default_true():
+    assert Settings.model_fields["TTS_NEIGHBOUR_CONTEXT"].default is True

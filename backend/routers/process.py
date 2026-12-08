@@ -6,8 +6,10 @@ POST /process/chapter - Full OCR → TTS pipeline
 
 import logging
 import asyncio
+import copy
 import io
 import re
+from dataclasses import replace
 from typing import List, Optional
 from PIL import Image
 from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException, status
@@ -16,8 +18,17 @@ from pydantic import BaseModel, Field, field_validator
 
 from backend.config import settings
 from backend.security import enforce_request_limits
-from backend.services.audio_tags import tag_panel, apply_tags
+from backend.services.audio_tags import (
+    tag_panel, apply_tags, tag_only_lines, valid_voice_tag, impact_word, impact_tag,
+)
 from backend.services.timing import StageTimer
+from backend.services.sfx import (
+    detect_sfx, strip_dialogue_sfx, sfx_word, SoundEffectService, SfxCue, sanitize_prompt,
+)
+from backend.services.ambience import AmbienceLibrary
+from backend.services.llm_client import llm_available, CallBudget
+from backend.services.scenes import panel_signals, segment
+from backend.services.tts import Overlay, TTSResult
 from backend.services import (
     GoogleVisionOCRService,
     TextBubbleGrouper,
@@ -29,6 +40,296 @@ from backend.services import (
 )
 
 logger = logging.getLogger(__name__)
+
+SFX_FETCH_CONCURRENCY = 2
+CONTEXT_NEIGHBOURS = 2  # nearest bubbles per side given to the checker
+CONTEXT_MAX_CHARS = 300  # cap per joined previous/next string
+MAX_PROMOTIONS_PER_REQUEST = 20  # LLM promotions of background text to dialogue, per request
+
+
+def _build_panel_crops(img, bubbles: list, background: list, budget_left: int) -> dict:
+    """{bubble index: base64 crop} for background bubbles, at most budget_left; never raises."""
+    from backend.services import llm_background
+
+    crops = {}
+    for bi, b in enumerate(bubbles):
+        if len(crops) >= budget_left:
+            break
+        if not any(b is x for x in background):
+            continue
+        bb = b.bounding_box
+        try:
+            crops[bi] = llm_background.make_crop(img, (bb.left, bb.top, bb.width, bb.height))
+        except Exception as e:
+            logger.warning(f"LLM crop failed: {type(e).__name__}")
+    return crops
+
+
+def _build_speaker_item(img, pi: int, bubbles: list, dialogue: list, panel_h: Optional[int] = None) -> Optional[dict]:
+    """Speaker-labelling item for a panel's classifier-dialogue bubbles; None when none or on failure."""
+    from backend.services import llm_speakers
+
+    chosen = [(bi, b) for bi, b in enumerate(bubbles) if any(b is x for x in dialogue)]
+    chosen = chosen[:llm_speakers.MAX_BUBBLES_PER_CALL]
+    if not chosen:
+        return None
+    try:
+        image = llm_speakers.make_panel_crop(
+            img, [(bi, (b.bounding_box.left, b.bounding_box.top, b.bounding_box.width, b.bounding_box.height))
+                  for bi, b in chosen])
+    except Exception as e:
+        logger.warning(f"LLM speaker crop failed: {type(e).__name__}")
+        return None
+    item = {"panel": pi, "image": image, "bubbles": [(bi, b.text) for bi, b in chosen]}
+    if settings.AUDIO_DYNAMIC_PAUSES_ENABLED and panel_h:
+        hints = {}
+        prev_bottom = None
+        for bi, b in chosen:  # numbers only, never comic text
+            bb = b.bounding_box
+            hints[bi] = "first" if prev_bottom is None else f"gap={max(0.0, bb.top - prev_bottom) / panel_h:.2f}h"
+            prev_bottom = bb.top + bb.height
+        item["hints"] = hints
+    return item
+
+
+def _remove_tbc(panels: list) -> set:
+    """
+    Deterministic "TO BE CONTINUED" removal from dialogue (whole-line, P < 0.85,
+    in the last panel or after the last non-TBC dialogue). Run on the final
+    dialogue state. Returns ids (id()) of removed bubbles.
+    """
+    from backend.services.llm_dialogue_check import is_tbc_line
+
+    last_panel = max((pi for pi, panel in enumerate(panels) if panel is not None), default=-1)
+    dlg, tbc = [], []
+    for pi, panel in enumerate(panels):
+        if panel is None:
+            continue
+        for bi, b in enumerate(panel["bubbles"]):
+            if not any(b is x for x in panel["dialogue"]):
+                continue
+            prob = panel["probs"][bi] if bi < len(panel["probs"]) else None
+            if is_tbc_line(b.text):
+                if prob is not None and float(prob) < 0.85:
+                    tbc.append((pi, bi, b))
+            else:
+                dlg.append((pi, bi))
+    last_dlg = max(dlg, default=(-1, -1))
+    hidden = set()
+    for pi, bi, b in tbc:
+        if pi == last_panel or (pi, bi) > last_dlg:
+            panel = panels[pi]
+            panel["dialogue"] = [x for x in panel["dialogue"] if x is not b]
+            panel["background"].append(b)
+            hidden.add(id(b))
+    if hidden:
+        logger.info(f"Removed {len(hidden)} 'to be continued' line(s) from dialogue")
+    return hidden
+
+
+async def _apply_llm_routing(panels: list) -> set:
+    """
+    Let the LLM re-check uncertain dialogue calls and route background bubbles.
+
+    Mutates each panel's "dialogue"/"background" lists (original order kept).
+    Returns ids (id()) of background bubbles to hide from audio tags/SFX.
+    Any failure falls back to the classifier's decisions.
+    """
+    from backend.services import llm_dialogue_check, llm_background, llm_speakers
+
+    speaker_items = [p["speaker_item"] for p in panels if p is not None and p.get("speaker_item")]
+    use_speakers = getattr(settings, "CHARACTER_VOICES_ENABLED", False) is True
+    check_items, sort_items, by_key = [], [], {}
+    flat = []
+    for pi, panel in enumerate(panels):
+        if panel is None:
+            continue
+        for bi, b in enumerate(panel["bubbles"]):
+            flat.append((pi, bi, b))
+    def _context(lo: int, hi: int, keep_tail: bool) -> str:
+        joined = " / ".join(x[2].text for x in flat[max(0, lo):max(0, hi)])
+        return joined[-CONTEXT_MAX_CHARS:] if keep_tail else joined[:CONTEXT_MAX_CHARS]
+
+    for n, (pi, bi, b) in enumerate(flat):
+        panel = panels[pi]
+        key = f"{pi}:{bi}"
+        by_key[key] = (panel, b)
+        prob = panel["probs"][bi] if bi < len(panel["probs"]) else None
+        if prob is None:
+            continue
+        item = {
+            "id": key,
+            "text": b.text,
+            "prev_text": _context(n - CONTEXT_NEIGHBOURS, n, True),
+            "next_text": _context(n + 1, n + 1 + CONTEXT_NEIGHBOURS, False),
+            "panel_position": round(b.bounding_box.center_y / max(1, panel["h"]), 2),
+            "prob": float(prob),
+            "is_dialogue": any(b is x for x in panel["dialogue"]),
+        }
+        check_items.append(item)
+        if any(b is x for x in panel["background"]):
+            crop = panel.get("crops", {}).get(bi)
+            sort_items.append({**{k: v for k, v in item.items() if k not in ("prob", "is_dialogue")}, "image": crop})
+
+    budgets = ()
+    checks, cleaned, sorted_parts, speaker_labels, pause_labels = {}, {}, {}, {}, {}
+    try:
+        # Run concurrently with separate budgets; the checker has priority and
+        # gets one call per chunk it will send, the sorter gets the remainder.
+        n_checker_chunks = llm_dialogue_check.count_chunks(check_items)
+        total = settings.LLM_MAX_CALLS_PER_REQUEST
+        checker_budget = CallBudget(min(total, n_checker_chunks))
+        sorter_budget = CallBudget(max(0, total - checker_budget.remaining))
+        budgets = (checker_budget, sorter_budget)
+        tasks = [
+            asyncio.to_thread(llm_dialogue_check.check_and_clean, check_items, checker_budget),
+            asyncio.to_thread(llm_background.sort_background, sort_items, sorter_budget),
+        ]
+        if speaker_items:
+            speaker_budget = CallBudget(settings.LLM_MAX_SPEAKER_CALLS_PER_REQUEST)
+            budgets += (speaker_budget,)
+            tasks.append(asyncio.to_thread(llm_speakers.label_speakers_and_pauses, speaker_items, speaker_budget))
+        results = await asyncio.wait_for(
+            asyncio.gather(*tasks), timeout=settings.LLM_TIMEOUT_SECONDS * 2,
+        )
+        (checks, cleaned), sorted_parts = results[0], results[1]
+        if speaker_items:
+            speaker_labels, pause_labels = results[2]
+    except Exception as e:
+        for b_ in budgets:
+            b_.exhaust()  # pending chunks stop taking calls
+        logger.warning(f"LLM routing failed, using classifier: {type(e).__name__}")
+        for panel in panels:
+            if panel is not None and panel.get("speaker_item"):
+                for b in panel["dialogue"]:
+                    if use_speakers:
+                        b.speaker = "unknown"  # no answer: may inherit the neighbouring speaker
+        return _remove_tbc(panels)
+
+    promote, drop, flips = set(), set(), set()
+    flips_to_dialogue = set()
+
+    def _order(k):
+        pi_, bi_ = k.split(":")
+        return int(pi_), int(bi_)
+
+    # Checker background->dialogue flips share the promotion cap (reading order; excess ignored)
+    skipped_promotions = 0
+    skipped_sorter_veto = 0
+    for key in sorted((k for k in checks if k in by_key), key=_order):
+        panel, b = by_key[key]
+        was_dialogue = any(b is x for x in panel["dialogue"])
+        if checks[key] == was_dialogue:
+            continue
+        if not was_dialogue:
+            kinds = {p.kind for p in sorted_parts.get(key, [])}
+            if kinds and kinds <= {"scenery_text", "garbage"}:
+                skipped_sorter_veto += 1  # sorter says scenery/garbage: keep it background
+                continue
+            if len(promote) + len(flips_to_dialogue) >= MAX_PROMOTIONS_PER_REQUEST:
+                skipped_promotions += 1
+                continue
+            flips_to_dialogue.add(key)
+        flips.add(key)
+    for key, parts in sorted(sorted_parts.items(), key=lambda kv: _order(kv[0]) if kv[0] in by_key else (1 << 30, 0)):
+        if key not in by_key:
+            continue
+        action = llm_background.route(parts)
+        if action == "promote":
+            if len(promote) + len(flips_to_dialogue) < MAX_PROMOTIONS_PER_REQUEST:
+                promote.add(key)
+            else:
+                skipped_promotions += 1
+        elif action == "drop":
+            drop.add(key)
+        if action == "keep":
+            panel, b = by_key[key]
+            for p in parts:
+                if p.kind == "vocal" and valid_voice_tag(p.voice_tag):
+                    panel.setdefault("llm_voice", {}).setdefault(id(b), [p.voice_tag])
+                if p.kind != "sfx" or not p.text.split():
+                    continue
+                if p.voice_impact and settings.IMPACT_VOICE_MAX_PER_CHAPTER > 0:
+                    word = impact_word(b.text, p.text)
+                    if word:  # narrator voices it; no clip for the same box
+                        panel.setdefault("llm_impact", []).append((b, word, impact_tag(p.impact_tag)))
+                        continue
+                token = re.sub(r"[^A-Za-z]", "", p.text.split()[0]).upper()
+                canon = sfx_word(token)
+                if canon is not None:
+                    if p.placement:  # lexicon words keep their clips; only placement is borrowed
+                        panel.setdefault("llm_placements", []).append((b, canon, p.placement))
+                    continue
+                logger.debug(f"LLM found non-lexicon SFX word in panel {key}: {token}")
+                prompt = sanitize_prompt(p.sound_prompt)
+                if prompt is None or not 1 <= len(token) <= 20:
+                    continue
+                panel.setdefault("llm_sfx", []).append((b, token, prompt, p.intensity or "normal", p.placement))
+
+    drop_ids = set()
+    for pi, panel in enumerate(panels):
+        if panel is None:
+            continue
+        dlg, bg = set(), set()
+        for bi, b in enumerate(panel["bubbles"]):
+            key = f"{pi}:{bi}"
+            is_d = any(b is x for x in panel["dialogue"])
+            if key in flips:
+                is_d = not is_d
+            elif key in promote and not is_d:
+                is_d = True
+            (dlg if is_d else bg).add(id(b))
+            if not is_d and key in drop:
+                drop_ids.add(id(b))
+        panel["dialogue"] = [b for b in panel["bubbles"] if id(b) in dlg]
+        panel["background"] = [b for b in panel["bubbles"] if id(b) in bg]
+    # Apply validated cleanups to final dialogue bubbles; empty result drops the bubble
+    n_cleaned = n_emptied = 0
+    for key, text in cleaned.items():
+        if key not in by_key:
+            continue
+        panel, b = by_key[key]
+        if not any(b is x for x in panel["dialogue"]):
+            continue
+        if not text:
+            panel["dialogue"] = [x for x in panel["dialogue"] if x is not b]
+            panel["background"].append(b)
+            drop_ids.add(id(b))
+            n_emptied += 1
+        else:
+            b.text = text
+            n_cleaned += 1
+    drop_ids |= _remove_tbc(panels)
+    # Speakers: only for final dialogue; bubbles without an answer are "unknown" (may inherit)
+    if speaker_items:
+        n_dlg = n_lab = 0
+        for panel in panels:
+            if panel is None:
+                continue
+            for b in panel["dialogue"]:
+                n_dlg += 1
+                key = next((k for k, (pn, bb) in by_key.items() if bb is b), None)
+                if key in speaker_labels:
+                    if use_speakers:
+                        b.speaker = speaker_labels[key]
+                    n_lab += 1
+                elif use_speakers:
+                    b.speaker = "unknown"
+                if key in pause_labels:
+                    b.llm_pause = pause_labels[key]  # lost when continuation merges lines (falls back to geometry)
+        groups = llm_speakers.group_panels(speaker_items)
+        n_calls = min(len(groups), settings.LLM_MAX_SPEAKER_CALLS_PER_REQUEST)
+        n_unsent = sum(len(g) for g in groups[n_calls:])
+        logger.info(
+            f"speaker labels for {n_lab}/{n_dlg} dialogue bubbles in {n_calls} calls "
+            f"({n_unsent} panels not sent)")
+    logger.info(f"LLM cleanup applied to {n_cleaned} bubbles, {n_emptied} dropped from dialogue")
+    logger.info(
+        f"LLM routing: {len(flips)} dialogue flips, {len(promote)} promoted "
+        f"({skipped_promotions} over cap, {skipped_sorter_veto} sorter-vetoed), {len(drop)} dropped"
+    )
+    return drop_ids
+
 
 router = APIRouter(prefix="/process", tags=["processing"])
 
@@ -163,6 +464,165 @@ def preprocess_text(text: str) -> str:
     
     preprocessor = get_text_preprocessor()
     return preprocessor.preprocess_for_tts(text, expressive=settings.TTS_SENTENCE_CASE)
+
+
+def _position(panel_id: int, box) -> tuple:
+    """(panel order, bbox top) used to place sound effects among dialogue."""
+    return (panel_id, getattr(box, "top", 0) if box is not None else 0)
+
+
+def _add_ambience_signals(signals: list, image_idx: int, image, caption_texts: list, texts: list) -> None:
+    """Append one PanelSignals (bytes or PIL image); failures leave a gap and ambience is skipped later."""
+    try:
+        if isinstance(image, (bytes, bytearray)):
+            image = Image.open(io.BytesIO(image))
+        signals.append(panel_signals(str(image_idx), image, caption_texts, texts))
+    except Exception as e:
+        logger.warning(f"Ambience signals failed for panel {image_idx}: {type(e).__name__}")
+
+
+def _llm_prompt_cues(panel: dict, image_idx: int, background_bubbles: list) -> list:
+    """Prompt cues for LLM-found non-lexicon sounds in this panel's kept background bubbles."""
+    cues, seen = [], set()
+    for b, word, prompt, intensity, placement in panel.get("llm_sfx", []):
+        if not any(b is x for x in background_bubbles) or prompt in seen:
+            continue
+        seen.add(prompt)
+        cues.append(SfxCue(word=word, intensity=intensity, panel_id=image_idx,
+                           bbox=getattr(b, "bounding_box", None), prompt=prompt, placement=placement))
+        logger.info(f"💥 LLM SFX '{word}' in panel {image_idx}")
+    return cues
+
+
+def _apply_llm_placements(cues: list, panel: dict) -> None:
+    """Copy the LLM's placement onto lexicon cues (same canonical word; same box preferred, else first unused)."""
+    avail = list(panel.get("llm_placements", []))
+    for cue in cues:
+        if cue.prompt is not None or cue.placement is not None:
+            continue
+        match = next((a for a in avail if a[1] == cue.word and getattr(a[0], "bounding_box", None) is cue.bbox), None)
+        if match is None:
+            match = next((a for a in avail if a[1] == cue.word), None)
+        if match is not None:
+            avail.remove(match)
+            cue.placement = match[2]
+
+
+def _cap_prompt_cues(cues: list) -> list:
+    """Keep at most SFX_MAX_PROMPT_SFX_PER_CHAPTER prompt cues (reading order); drop the rest."""
+    limit = settings.SFX_MAX_PROMPT_SFX_PER_CHAPTER
+    kept, used, dropped = [], 0, 0
+    for cue in cues:
+        if cue.prompt:
+            if used >= limit:
+                dropped += 1
+                continue
+            used += 1
+        kept.append(cue)
+    if dropped:
+        logger.info(f"Dropped {dropped} prompt SFX over the per-chapter cap of {limit}")
+    return kept
+
+
+def _build_ambience(signals: list, sfx_words: dict, speech_positions: list, tts_results: list, n_images: int) -> list:
+    """[(first_order, last_order, bed audio)] per scene; logs one summary, never raises."""
+    try:
+        if len(signals) != n_images:
+            return []  # a panel failed to read; panel indices would be off
+        scenes = segment(signals, sfx_words)
+        library = AmbienceLibrary(settings.AMBIENCE_LIBRARY_DIR)
+        spoken = {r.reading_order for r in tts_results}
+        ambience, beds_used = [], []
+        for scene in scenes:
+            if scene.bed is None:
+                continue
+            orders = [
+                i + 1 for i, (panel, _) in enumerate(speech_positions)
+                if scene.first_panel <= panel <= scene.last_panel and (i + 1) in spoken
+            ]
+            if not orders:
+                continue
+            audio = library.get(scene.bed)
+            if audio is None:
+                continue
+            ambience.append((min(orders), max(orders), audio))
+            beds_used.append(scene.bed)
+        logger.info(f"Ambience: {len(scenes)} scenes, {len(ambience)} beds used {beds_used}")
+        return ambience
+    except Exception as e:
+        logger.warning(f"Ambience skipped: {type(e).__name__}")
+        return []
+
+
+async def _fetch_sfx_clips(
+    service: SoundEffectService, cues: list, limiter: Optional[asyncio.Semaphore] = None
+) -> list:
+    """Fetch clips (2 at a time, off the event loop, each also holding the shared
+    `limiter` if given). Returns [(cue, mp3 bytes)]; failures are dropped."""
+    # Leave at least one shared slot for TTS when the API limit allows it
+    inner = max(1, min(SFX_FETCH_CONCURRENCY, int(settings.ELEVENLABS_MAX_PARALLEL_REQUESTS) - 1))
+    semaphore = asyncio.Semaphore(inner)
+    try:
+        service.plan(cues)
+    except Exception as e:
+        logger.warning(f"SFX planning failed: {type(e).__name__}")
+
+    def render(cue) -> Optional[bytes]:
+        clip = service.get_clip(cue)
+        if clip is None:
+            return None
+        buffer = io.BytesIO()
+        clip.export(buffer, format="mp3")
+        return buffer.getvalue()
+
+    async def fetch(cue):
+        async with semaphore:
+            try:
+                if limiter is None:
+                    data = await asyncio.to_thread(render, cue)
+                else:
+                    async with limiter:
+                        data = await asyncio.to_thread(render, cue)
+            except Exception as e:
+                logger.warning(f"SFX clip failed: {type(e).__name__}")
+                return None
+        return (cue, data) if data else None
+
+    results = await asyncio.gather(*(fetch(cue) for cue in cues), return_exceptions=True)
+    try:
+        service.log_summary()
+    except Exception:
+        pass
+    return [r for r in results if isinstance(r, tuple)]
+
+
+def _merge_sfx(tts_results: List[TTSResult], speech_positions: list, sfx_clips: list) -> List[TTSResult]:
+    """Attach each effect to the first line at/after it (mixed under that line); trailing ones are appended."""
+    if not sfx_clips:
+        return tts_results
+    speech = {r.reading_order: r for r in tts_results}
+    attached = {}  # reading_order -> [(position, overlay)]
+    trailing = []
+    for cue, data in sfx_clips:
+        key = _position(cue.panel_id, cue.bbox)
+        slot = next((i for i, pos in enumerate(speech_positions) if pos >= key and (i + 1) in speech), None)
+        if slot is None:
+            trailing.append((key, data, cue.intensity))
+        else:
+            attached.setdefault(slot + 1, []).append((key, Overlay(data, cue.intensity, getattr(cue, "placement", None), getattr(cue, "hits", 1))))
+
+    merged = []
+    for result in tts_results:
+        items = sorted(attached.get(result.reading_order, []), key=lambda item: item[0])
+        if items:
+            result = replace(result, overlays=result.overlays + tuple(o for _, o in items))
+        merged.append(result)
+
+    voice_id = tts_results[0].voice_id if tts_results else ""
+    next_order = max((r.reading_order for r in tts_results), default=0) + 1
+    for n, (_, data, intensity) in enumerate(sorted(trailing, key=lambda item: item[0]), start=next_order):
+        merged.append(TTSResult(text="", audio_bytes=data, reading_order=n, voice_id=voice_id, optional=True, intensity=intensity))
+    return merged
 
 
 @router.post(
@@ -327,27 +787,144 @@ async def process_chapter(
 
         logger.info("Classifying text bubbles (dialogue vs background)")
         filtered_bubble_groups = []
+        sfx_cues = []
+        ambience_signals = []  # one per image (empty panels included) when ambience is on
+        ambience_sfx_words = {}
         
+        # Pass A: classifier split per panel
+        use_llm = llm_available()
+        panels = []
+        crop_budget = settings.LLM_MAX_CALLS_PER_REQUEST * settings.LLM_MAX_ITEMS_PER_CALL
+        use_speakers = use_llm and settings.CHARACTER_VOICES_ENABLED is True
+        use_pauses = settings.AUDIO_DYNAMIC_PAUSES_ENABLED is True
+        from backend.services import llm_speakers
+        speaker_image_budget = (
+            settings.LLM_MAX_SPEAKER_CALLS_PER_REQUEST * llm_speakers.MAX_IMAGES_PER_CALL
+            if use_llm and (use_speakers or use_pauses) else 0
+        )
         for image_idx, image_bubbles in enumerate(bubble_groups):
             if not image_bubbles:
-                filtered_bubble_groups.append([])
+                panels.append(None)
                 continue
-            
-            # Get image dimensions for classification
             img = Image.open(io.BytesIO(image_bytes_list[image_idx]))
             image_width, image_height = img.size
-            
-            # Split into dialogue/narration and background bubbles
-            filtered_bubbles, background_bubbles = text_box_classifier.split_text_bubbles(
-                image_bubbles,
-                image_width,
-                image_height,
-                image=img  # background brightness features
-            )
+            if use_llm:
+                dialogue, background, probs = text_box_classifier.split_text_bubbles(
+                    image_bubbles,
+                    image_width,
+                    image_height,
+                    image=img,  # background brightness features
+                    return_probs=True
+                )
+            else:
+                dialogue, background = text_box_classifier.split_text_bubbles(
+                    image_bubbles,
+                    image_width,
+                    image_height,
+                    image=img  # background brightness features
+                )
+                probs = []
+            crops = {}
+            if use_llm and crop_budget > 0:
+                crops = await asyncio.to_thread(
+                    _build_panel_crops, img, image_bubbles, background, crop_budget)
+                crop_budget -= len(crops)
+            speaker_item = None
+            if speaker_image_budget > 0:
+                speaker_item = await asyncio.to_thread(
+                    _build_speaker_item, img, image_idx, image_bubbles, dialogue, image_height)
+                if speaker_item:
+                    speaker_image_budget -= 1
+            img.close()  # pass B reopens from bytes only if ambience needs it
+            panels.append({
+                "w": image_width, "h": image_height,
+                "bubbles": image_bubbles, "dialogue": dialogue,
+                "background": background, "probs": probs, "crops": crops,
+            })
+            if speaker_item:
+                panels[-1]["speaker_item"] = speaker_item
 
-            # Sound words (SOB, GIGGLE...) in or next to dialogue → audio tags
+        # Optional LLM second opinion (uncertain dialogue + background routing)
+        drop_ids = set()
+        if use_llm:
+            drop_ids = await _apply_llm_routing(panels)
+            timer.lap("llm")
+
+        impacts_left = settings.IMPACT_VOICE_MAX_PER_CHAPTER
+        for image_idx, panel in enumerate(panels):
+            if panel is None:
+                filtered_bubble_groups.append([])
+                if settings.AMBIENCE_ENABLED:
+                    _add_ambience_signals(ambience_signals, image_idx, image_bytes_list[image_idx], [], [])
+                continue
+
+            image_bubbles = panel["bubbles"]
+            image_width, image_height = panel["w"], panel["h"]
+            filtered_bubbles = panel["dialogue"]
+            ambience_background = panel["background"]
+            background_bubbles = [b for b in ambience_background if id(b) not in drop_ids]
+
+            # Impact words (BAM, PEWW...) the narrator voices: own line, capped per chapter
+            voiced_ids = set()
+            impact_lines = []
+            for b, word, tag in panel.get("llm_impact", []):
+                if impacts_left <= 0:
+                    break
+                if id(b) in voiced_ids or not any(b is x for x in background_bubbles):
+                    continue
+                line = copy.copy(b)
+                line.text = word
+                line.audio_tags = [tag] if settings.TTS_AUDIO_TAGS else []
+                line.standalone = True
+                if use_speakers:
+                    line.speaker = "impact"
+                impact_lines.append(line)
+                voiced_ids.add(id(b))
+                impacts_left -= 1
+                logger.info(f"🔊 Impact '{word}' voiced as its own line in panel {image_idx}")
+            background_bubbles = [b for b in background_bubbles if id(b) not in voiced_ids]
+
+            # Sound words (SOB, GIGGLE...) in or next to dialogue → audio tags.
+            # Lone sighs/yawns (and LLM-tagged vocal sounds) with no neighbour become tag-only TTS lines.
             if settings.TTS_AUDIO_TAGS:
-                tag_panel(filtered_bubbles, background_bubbles)
+                unattached = []
+                llm_voice = panel.get("llm_voice", {})
+                tag_panel(filtered_bubbles, background_bubbles, unattached=unattached, extra_tags=llm_voice)
+                for line in tag_only_lines(unattached, llm_voice):
+                    if use_speakers:
+                        line.speaker = "unknown"  # takes the neighbouring speaker
+                    at = next((i for i, d in enumerate(filtered_bubbles)
+                               if d.bounding_box.top > line.bounding_box.top), len(filtered_bubbles))
+                    filtered_bubbles.insert(at, line)
+
+            # Physical sound effects (BANG, KNOCK...) become optional audio clips
+            if settings.SFX_ENABLED:
+                try:
+                    sfx_cues.extend(strip_dialogue_sfx(filtered_bubbles, image_idx))
+                    lex_cues = detect_sfx(background_bubbles, image_idx, image_width * image_height)
+                    _apply_llm_placements(lex_cues, panel)
+                    sfx_cues.extend(lex_cues)
+                    sfx_cues.extend(_llm_prompt_cues(panel, image_idx, background_bubbles))
+                except Exception as e:
+                    logger.warning(f"SFX detection failed for panel {image_idx}: {type(e).__name__}")
+
+            # Inserted after SFX stripping so the voiced word stays in its own line
+            for line in impact_lines:
+                at = next((i for i, d in enumerate(filtered_bubbles)
+                           if d.bounding_box.top > line.bounding_box.top), len(filtered_bubbles))
+                filtered_bubbles.insert(at, line)
+
+            if settings.AMBIENCE_ENABLED:
+                _add_ambience_signals(
+                    ambience_signals, image_idx, image_bytes_list[image_idx],
+                    [b.text for b in ambience_background], [b.text for b in filtered_bubbles],
+                )
+                try:
+                    words = [c.word for c in detect_sfx(ambience_background, image_idx, image_width * image_height)]
+                    if words:
+                        ambience_sfx_words[str(image_idx)] = words
+                except Exception as e:
+                    logger.warning(f"Ambience SFX words failed for panel {image_idx}: {type(e).__name__}")
 
             filtered_bubble_groups.append(filtered_bubbles)
             logger.info(
@@ -382,6 +959,12 @@ async def process_chapter(
         
         logger.info("Preprocessing text for TTS")
         preprocessed_texts = []
+        speech_positions = []  # (panel, top) of each TTS line, for placing sound effects
+        line_speakers = []  # (speaker, panel) per TTS line, for character voices
+        line_pauses = []  # ms of silence before each TTS line (None = default)
+        prev_line = None  # (panel_id, bbox) of the previous TTS line
+        pause_counts = {}
+        panel_heights = {pi: p["h"] for pi, p in enumerate(panels) if p is not None}
         for bubble in text_bubbles:
 
             preprocessed = preprocess_text(bubble.text)
@@ -391,6 +974,23 @@ async def process_chapter(
                 preprocessed = apply_tags(preprocessed, bubble.audio_tags)
             if preprocessed:  # Only include non-empty text
                 preprocessed_texts.append(preprocessed)
+                speech_positions.append(_position(bubble.panel_id, bubble.bounding_box))
+                line_speakers.append((getattr(bubble, "speaker", "narrator"), bubble.panel_id))
+                if use_pauses:
+                    from backend.services import pauses
+                    bb = bubble.bounding_box
+                    box = (bb.left, bb.top, bb.width, bb.height) if bb is not None else None
+                    prev_box = prev_line[1] if prev_line else None
+                    tier = getattr(bubble, "llm_pause", None)
+                    if tier not in pauses.PAUSE_TIERS:
+                        tier = pauses.pause_tier(
+                            prev_box, box, panel_heights.get(bubble.panel_id, 1),
+                            prev_line is None or prev_line[0] != bubble.panel_id)
+                    pause_counts[tier] = pause_counts.get(tier, 0) + 1
+                    line_pauses.append(pauses.tier_to_ms(tier, settings.AUDIO_PAUSE_DURATION_MS))
+                    prev_line = (bubble.panel_id, box)
+                else:
+                    line_pauses.append(None)
         
         if not preprocessed_texts:
             raise HTTPException(
@@ -411,45 +1011,111 @@ async def process_chapter(
             )
 
         
-        logger.info(f"Generating TTS for {len(preprocessed_texts)} bubbles")
+        sfx_task = None
+        # One limiter shared by TTS and SFX so freed slots go to whoever needs them
+        api_limiter = asyncio.Semaphore(max(1, int(settings.ELEVENLABS_MAX_PARALLEL_REQUESTS)))
         try:
-            tts_results = await tts_service.generate_speech_batch(
-                preprocessed_texts,
-                voice_id = "onwK4e9ZLuTAKqWW03F9"
-            )
-            timer.lap("tts")
-        except Exception as e:
-            logger.error(f"TTS generation failed for chapter {chapter_id}: {e}")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=client_error_detail("TTS generation failed", e)
-            )
-        
-        if not tts_results:
-            logger.error(f"TTS generated no audio for chapter {chapter_id}")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="TTS generation produced no audio. Please try again."
-            )
-        
-        logger.info(f"Generated {len(tts_results)} audio clips")
+            if settings.SFX_ENABLED and sfx_cues and settings.SFX_MAX_CLIPS_PER_CHAPTER > 0:
+                sfx_cues = _cap_prompt_cues(sfx_cues)[:settings.SFX_MAX_CLIPS_PER_CHAPTER]
+                logger.info(f"Fetching {len(sfx_cues)} sound effects alongside TTS")
+                try:
+                    sfx_task = asyncio.create_task(_fetch_sfx_clips(SoundEffectService(), sfx_cues, api_limiter))
+                except Exception as e:
+                    logger.warning(f"Sound effects unavailable: {type(e).__name__}")
 
-        # Lines still without audio after retries (1-based reading order). The
-        # chapter is returned without them rather than failing, but reported.
-        returned_orders = {result.reading_order for result in tts_results}
-        missing_lines = [n for n in range(1, len(preprocessed_texts) + 1) if n not in returned_orders]
-        if missing_lines:
-            logger.warning(
-                f"Chapter {chapter_id} is missing audio for {len(missing_lines)}/"
-                f"{len(preprocessed_texts)} lines: {missing_lines}"
-            )
+            logger.info(f"Generating TTS for {len(preprocessed_texts)} bubbles")
+            tts_kwargs = {}
+            if use_speakers:
+                from backend.services import llm_speakers
+                final_speakers = llm_speakers.resolve_speakers(line_speakers)
+                voices = {
+                    "adult_female": settings.VOICE_ADULT_FEMALE, "adult_male": settings.VOICE_ADULT_MALE,
+                    "child_male": settings.VOICE_CHILD_MALE or settings.VOICE_ADULT_MALE,  # child voices optional
+                    "child_female": settings.VOICE_CHILD_FEMALE or settings.VOICE_ADULT_FEMALE,
+                }
+                tts_kwargs["voice_ids"] = [voices.get(sp) or None for sp in final_speakers]
+                counts = {sp: final_speakers.count(sp) for sp in sorted(set(final_speakers))}
+                logger.info(f"Character voices per speaker: {counts}")
+                for n, sp in enumerate(final_speakers, 1):
+                    logger.debug(f"Line {n} speaker: {sp}")
+            try:
+                tts_results = await tts_service.generate_speech_batch(
+                    preprocessed_texts,
+                    voice_id = settings.ELEVENLABS_VOICE_ID,  # narrator / single voice
+                    limiter = api_limiter,
+                    **tts_kwargs
+                )
+                timer.lap("tts")
+            except Exception as e:
+                if sfx_task:
+                    sfx_task.cancel()
+                logger.error(f"TTS generation failed for chapter {chapter_id}: {e}")
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=client_error_detail("TTS generation failed", e)
+                )
         
+            if not tts_results:
+                logger.error(f"TTS generated no audio for chapter {chapter_id}")
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="TTS generation produced no audio. Please try again."
+                )
+        
+            logger.info(f"Generated {len(tts_results)} audio clips")
+            if use_pauses:
+                logger.info(f"Pause tiers: {dict(sorted(pause_counts.items()))}")
+                tts_results = [
+                    replace(r, pause_before_ms=line_pauses[r.reading_order - 1])
+                    if not r.optional and 1 <= r.reading_order <= len(line_pauses) else r
+                    for r in tts_results
+                ]
+
+            # Lines still without audio after retries (1-based reading order). The
+            # chapter is returned without them rather than failing, but reported.
+            returned_orders = {result.reading_order for result in tts_results if not result.optional}
+            missing_lines = [n for n in range(1, len(preprocessed_texts) + 1) if n not in returned_orders]
+            if missing_lines:
+                logger.warning(
+                    f"Chapter {chapter_id} is missing audio for {len(missing_lines)}/"
+                    f"{len(preprocessed_texts)} lines: {missing_lines}"
+                )
+        
+            if sfx_task:
+                try:
+                    sfx_clips = await sfx_task
+                    tts_results = _merge_sfx(tts_results, speech_positions, sfx_clips)
+                    logger.info(f"Mixed {len(sfx_clips)} sound effects into chapter {chapter_id}")
+                except Exception as e:
+                    logger.warning(f"Sound effects skipped for chapter {chapter_id}: {type(e).__name__}")
+                timer.lap("sfx")
+        finally:
+            if sfx_task and not sfx_task.done():
+                sfx_task.cancel()
+
+        ambience = []
+        if settings.AMBIENCE_ENABLED:
+            ambience = await asyncio.to_thread(
+                _build_ambience, ambience_signals, ambience_sfx_words, speech_positions,
+                tts_results, len(image_bytes_list),
+            )
+
         logger.info("Stitching audio clips")
         try:
             # One pass: the duration comes from the stitched audio, no second decode
-            mp3_bytes, duration_ms = await asyncio.to_thread(
-                audio_stitcher.stitch_audio_clips_with_duration, tts_results, output_format="mp3"
-            )
+            stitch_kwargs = {"ambience": ambience} if ambience else {}
+            try:
+                mp3_bytes, duration_ms = await asyncio.to_thread(
+                    audio_stitcher.stitch_audio_clips_with_duration, tts_results, output_format="mp3",
+                    **stitch_kwargs
+                )
+            except Exception as e:
+                if not ambience:
+                    raise
+                logger.warning(f"Stitching with ambience failed ({type(e).__name__}); retrying without")
+                mp3_bytes, duration_ms = await asyncio.to_thread(
+                    audio_stitcher.stitch_audio_clips_with_duration, tts_results, output_format="mp3"
+                )
             timer.lap("stitch")
         except Exception as e:
             logger.error(f"Audio stitching failed for chapter {chapter_id}: {e}")
