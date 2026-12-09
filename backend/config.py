@@ -209,6 +209,34 @@ class Settings(BaseSettings):
         description="Images prepared first in stream mode so audio starts sooner (0 = prepare everything at once)"
     )
 
+    # Chapter cache (finished stream results, replayed without any paid calls; off by default)
+    CACHE_ENABLED: bool = Field(
+        default=False,
+        description="Cache finished chapter streams on disk, keyed by image content + pipeline fingerprint"
+    )
+    CACHE_DIR: str = Field(
+        default="cache/chapters",
+        description="Directory for the chapter cache (sqlite index + NDJSON entries)"
+    )
+    CACHE_MAX_BYTES: int = Field(
+        default=2_147_483_648, ge=0,
+        description="Max total size of cached chapters; least recently used entries are evicted"
+    )
+    CACHE_TTL_DAYS: int = Field(
+        default=30, ge=1,
+        description="Cached chapters unused for this long expire"
+    )
+
+    CHAPTER_BUILD_MAX_CONCURRENT: int = Field(
+        default=4, ge=1,
+        description="Max detached chapter builds running at once per worker; extra requests get 503"
+    )
+
+    CHAPTER_BUILD_MAX_PER_CLIENT: int = Field(
+        default=1, ge=1,
+        description="Max concurrent chapter builds per API key / IP per worker; extra requests get 429"
+    )
+
     # Audio Processing
     AUDIO_PAUSE_DURATION_MS: int = Field(
         default=700,
@@ -217,6 +245,30 @@ class Settings(BaseSettings):
     AUDIO_DYNAMIC_PAUSES_ENABLED: bool = Field(
         default=False,
         description="Scale the pause before each bubble (short/normal/long) from layout gaps and LLM hints"
+    )
+    ART_PAUSES_ENABLED: bool = Field(
+        default=True,
+        description="Add silence between two spoken lines in proportion to the art between them"
+    )
+    ART_PAUSE_SECONDS_PER_SCREEN: float = Field(
+        default=1.5, ge=0, le=10,
+        description="Seconds of silence per screen of art skipped"
+    )
+    ART_PAUSE_MAX_SECONDS: float = Field(
+        default=6.0, ge=0, le=30,
+        description="Longest art pause in seconds"
+    )
+    ART_PAUSE_MAX_TOTAL_SECONDS: float = Field(
+        default=120.0, ge=0, le=600,
+        description="Total art-pause silence allowed per chapter; later gaps get none once spent"
+    )
+    ART_PAUSE_MIN_SCREENS: float = Field(
+        default=1.0, ge=0,
+        description="Art gaps shorter than this many screens add no pause"
+    )
+    ART_PAUSE_SCREEN_ASPECT: float = Field(
+        default=1.25, gt=0,
+        description="Assumed screen height / image width, used to turn art pixels into screens"
     )
     AUDIO_OUTPUT_FORMAT: str = Field(
         default="mp3",

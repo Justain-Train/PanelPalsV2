@@ -1,4 +1,4 @@
-import type { ActiveLine, LineTiming } from "../shared/protocol";
+import type { ActiveLine, ArtPause, LineTiming } from "../shared/protocol";
 
 export interface GlobalLine {
   line_index: number;
@@ -7,6 +7,7 @@ export interface GlobalLine {
   kind: string;
   startMs: number;
   endMs: number;
+  artPauseMs: number;
 }
 
 // Lines with global (whole-stream) times, kept sorted by start.
@@ -23,6 +24,7 @@ export class Timeline {
         kind: l.kind,
         startMs: chunkStartMs + l.start_ms,
         endMs: chunkStartMs + l.end_ms,
+        artPauseMs: l.art_pause_ms ?? 0,
       });
     }
     this.lines.sort((a, b) => a.startMs - b.startMs);
@@ -59,6 +61,36 @@ export class Timeline {
   activeAt(ms: number): ActiveLine | null {
     const l = this.activeLineAt(ms);
     return l ? { line_index: l.line_index, image_index: l.image_index, bbox: l.bbox } : null;
+  }
+
+  // Art-pause gap containing ms (prev end <= ms < next line start), or null.
+  artPauseAt(ms: number, rate: number, playing: boolean): ArtPause | null {
+    let lo = 0;
+    let hi = this.lines.length - 1;
+    let next = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if ((this.lines[mid] as GlobalLine).startMs > ms) {
+        next = mid;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    if (next < 0) return null;
+    const b = this.lines[next] as GlobalLine;
+    if (b.artPauseMs <= 0) return null;
+    const prev = next > 0 ? (this.lines[next - 1] as GlobalLine) : null;
+    if (prev && ms < prev.endMs) return null;
+    const startMs = prev ? prev.endMs : Math.max(0, b.startMs - b.artPauseMs);
+    return {
+      toLine: { line_index: b.line_index, image_index: b.image_index, bbox: b.bbox },
+      startMs,
+      endMs: b.startMs,
+      positionMs: ms,
+      rate,
+      playing,
+    };
   }
 
   // Highest image_index of any line that has started by ms; -1 if none.

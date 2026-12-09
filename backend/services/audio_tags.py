@@ -261,3 +261,28 @@ def impact_word(ocr_text: str, llm_text: str) -> Optional[str]:
         return None
     word = re.sub(r"(.)\1{2,}", r"\1\1", want)
     return f"{word}!" if 1 <= len(word) <= IMPACT_MAX_LETTERS else None
+
+
+SCENE_MAX_WORDS = 3
+
+
+def scene_phrase(ocr_text: str, llm_text: str) -> Optional[str]:
+    """
+    Calm narrator phrase for a scene-setting sound: 'STEP STEP STEP' -> 'STEP... STEP... STEP...'.
+    Every word must be a whole letters-only token of the OCR text (no invented words).
+    """
+    if not isinstance(ocr_text, str) or not isinstance(llm_text, str):
+        return None
+    ocr_words = {
+        _letters(t) for t in ocr_text.split() if re.fullmatch(r"[A-Za-z]+", re.sub(r"[^\w]", "", t))
+    }
+    words = []
+    for t in llm_text.split()[:SCENE_MAX_WORDS]:
+        want = _letters(t)
+        if not want or want not in ocr_words:
+            return None
+        word = re.sub(r"(.)\1{2,}", r"\1\1", want)
+        if not 1 <= len(word) <= IMPACT_MAX_LETTERS:
+            return None
+        words.append(word)
+    return "... ".join(words) + "..." if words else None

@@ -2,8 +2,7 @@ import { render } from "preact";
 import tokens from "../ui/tokens.css?inline";
 import components from "../ui/components.css?inline";
 import { Player } from "./Player";
-
-const HOST_ID = "panelpals-player-host";
+import { PLAYER_HOST_ID as HOST_ID } from "./follow";
 
 export function mountPlayer(doc: Document = document): HTMLElement {
   const existing = doc.getElementById(HOST_ID);

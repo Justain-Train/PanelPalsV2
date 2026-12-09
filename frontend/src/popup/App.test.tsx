@@ -53,4 +53,19 @@ describe("Popup", () => {
     expect(el.innerHTML).not.toContain("secret-key");
     expect((el.querySelector('input[type="password"]') as HTMLInputElement).value).toBe("");
   });
+
+  it("Auto-scroll toggle reflects default and saves followScroll", async () => {
+    await mount();
+    const box = el.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(box.checked).toBe(true);
+    await act(async () => { box.checked = false; box.dispatchEvent(new Event("change", { bubbles: true })); });
+    await flush();
+    expect(c.storage.local.data.followScroll).toBe(false);
+  });
+
+  it("Auto-scroll loads saved off state", async () => {
+    c.storage.local.data.followScroll = false;
+    await mount();
+    expect((el.querySelector('input[type="checkbox"]') as HTMLInputElement).checked).toBe(false);
+  });
 });

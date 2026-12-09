@@ -32,7 +32,10 @@ CONCURRENCY_MAX_DELAY_SECONDS = 20.0
 # Past this many seconds from batch start, concurrency errors stop being retried
 CONCURRENCY_RETRY_WINDOW_SECONDS = 90.0
 
-ELEVENLABS_TTS_URL = "https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=mp3_44100_128"
+TTS_MODEL_ID = "eleven_v4_turbo"
+TTS_VOICE_SETTINGS = {"stability": 0.5, "similarity_boost": 0.75}
+TTS_OUTPUT_FORMAT = "mp3_44100_128"
+ELEVENLABS_TTS_URL = "https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=" + TTS_OUTPUT_FORMAT
 VOICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9]{1,64}$")
 MAX_TEXT_CHARS_PER_LINE = 2000
 MAX_ERROR_BODY_BYTES = 64_000
@@ -277,12 +280,9 @@ class ElevenLabsTTSService:
                 text=text,
                 voice=Voice(
                     voice_id=voice_id,
-                    settings=VoiceSettings(
-                        stability=0.5,
-                        similarity_boost=0.75
-                    )
+                    settings=VoiceSettings(**TTS_VOICE_SETTINGS)
                 ),
-                model="eleven_v4_turbo",
+                model=TTS_MODEL_ID,
                 api_key=self.api_key,
                 **context
             )

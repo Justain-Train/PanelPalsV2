@@ -69,6 +69,27 @@ function Connection() {
   );
 }
 
+function AutoScroll() {
+  const [on, setOn] = useState(true);
+  useEffect(() => {
+    void getSettings().then((s) => setOn(s.followScroll));
+  }, []);
+  return (
+    <label class="pp-row between">
+      <span class="pp-sub">Auto-scroll</span>
+      <input
+        type="checkbox"
+        checked={on}
+        onChange={(e) => {
+          const v = (e.currentTarget as HTMLInputElement).checked;
+          setOn(v);
+          void saveSettings({ followScroll: v });
+        }}
+      />
+    </label>
+  );
+}
+
 export function App() {
   const state = usePlayerState();
   const [detected, setDetected] = useState<{ chapter: ChapterInfo | null; tabId?: number } | null>(null);
@@ -115,6 +136,7 @@ export function App() {
           <span class="pp-sub">Speed</span>
           <SpeedSelector rate={state.rate} onChange={(rate) => void sendCommand({ kind: "PLAYER_SET_RATE", rate })} />
         </div>
+        <AutoScroll />
         <Connection />
       </div>
     </div>

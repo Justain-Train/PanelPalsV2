@@ -39,6 +39,14 @@ def no_real_anthropic_key(monkeypatch):
     monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", SecretStr(""))
 
 
+@pytest.fixture(autouse=True)
+def no_real_chapter_cache(monkeypatch, tmp_path):
+    """The real .env may enable the chapter cache; keep it off (and out of the repo's cache/) unless a test opts in."""
+    from backend.config import settings
+    monkeypatch.setattr(settings, "CACHE_ENABLED", False)
+    monkeypatch.setattr(settings, "CACHE_DIR", str(tmp_path / "chapter-cache"))
+
+
 @pytest.fixture
 def test_client():
     """

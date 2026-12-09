@@ -32,4 +32,33 @@ describe("Timeline", () => {
     expect(t.panelProgress(250)).toBe(-1);
     expect(t.activeLineAt(250)).toBeNull();
   });
+
+  describe("artPauseAt", () => {
+    const ap = (i: number, s: number, e: number, pause?: number) => ({ ...line(i, i, s, e), art_pause_ms: pause });
+    const mk = () => {
+      const t = new Timeline();
+      t.addChunk(0, 5000, [ap(0, 0, 500), ap(1, 2000, 2500, 1200), ap(2, 2600, 2900, 0)]);
+      return t;
+    };
+    it("returns the gap inside it", () => {
+      const r = mk().artPauseAt(1000, 1.5, true);
+      expect(r).toMatchObject({ startMs: 500, endMs: 2000, positionMs: 1000, rate: 1.5, playing: true });
+      expect(r?.toLine.line_index).toBe(1);
+    });
+    it("null before the gap, at B.start, and when art is 0", () => {
+      const t = mk();
+      expect(t.artPauseAt(300, 1, true)).toBeNull();
+      expect(t.artPauseAt(2000, 1, true)).toBeNull();
+      expect(t.artPauseAt(2550, 1, true)).toBeNull();
+      expect(t.artPauseAt(9999, 1, true)).toBeNull();
+    });
+    it("first line uses start - pause, clamped at 0", () => {
+      const t = new Timeline();
+      t.addChunk(0, 5000, [ap(0, 1000, 1500, 600)]);
+      expect(t.artPauseAt(500, 1, false)).toMatchObject({ startMs: 400, endMs: 1000, playing: false });
+      const u = new Timeline();
+      u.addChunk(0, 5000, [ap(0, 300, 500, 600)]);
+      expect(u.artPauseAt(0, 1, true)?.startMs).toBe(0);
+    });
+  });
 });

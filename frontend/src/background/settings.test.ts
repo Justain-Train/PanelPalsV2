@@ -8,11 +8,11 @@ beforeEach(() => {
 
 describe("settings", () => {
   it("returns defaults", async () => {
-    expect(await getSettings()).toEqual({ baseUrl: "http://localhost:8000", rate: 1 });
+    expect(await getSettings()).toEqual({ baseUrl: "http://localhost:8000", rate: 1, followScroll: true });
   });
   it("round-trips values", async () => {
-    await saveSettings({ baseUrl: "https://www.webtoons.com", apiKey: "k", rate: 1.25 });
-    expect(await getSettings()).toEqual({ baseUrl: "https://www.webtoons.com", apiKey: "k", rate: 1.25 });
+    await saveSettings({ baseUrl: "https://www.webtoons.com", apiKey: "k", rate: 1.25, followScroll: true });
+    expect(await getSettings()).toEqual({ baseUrl: "https://www.webtoons.com", apiKey: "k", rate: 1.25, followScroll: true });
   });
   it("validates baseUrl against host_permissions", () => {
     expect(isBaseUrlAllowed("http://localhost:8000")).toBe(true);

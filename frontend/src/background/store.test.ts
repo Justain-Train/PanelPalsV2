@@ -40,4 +40,12 @@ describe("reducer", () => {
     expect(e).toMatchObject({ status: "error", errorMessage: "x", rate: 2, tabId: 3 });
     expect(reducer(e, { type: "STOPPED" })).toEqual({ ...initialPlayerState, rate: 2 });
   });
+  it("passes artPause through and defaults to null", () => {
+    const ap = { toLine: { line_index: 1, image_index: 0, bbox: null }, startMs: 0, endMs: 10, positionMs: 5, rate: 1, playing: true };
+    let s = reducer(initialPlayerState, { type: "PLAY_REQUESTED", chapter, tabId: 7, rate: 1 });
+    s = reducer(s, { type: "OFFSCREEN_STATUS", msg: status({ artPause: ap }) });
+    expect(s.artPause).toEqual(ap);
+    s = reducer(s, { type: "OFFSCREEN_STATUS", msg: status({}) });
+    expect(s.artPause).toBeNull();
+  });
 });

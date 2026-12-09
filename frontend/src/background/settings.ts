@@ -2,17 +2,20 @@ export interface Settings {
   baseUrl: string;
   apiKey?: string;
   rate: number;
+  followScroll: boolean;
 }
 
 export const DEFAULT_BASE_URL = "http://localhost:8000";
 export const DEFAULT_RATE = 1;
+export const DEFAULT_FOLLOW_SCROLL = true;
 export const BASE_URL_ERROR = "Backend URL not allowed";
 
 export async function getSettings(): Promise<Settings> {
-  const raw = (await chrome.storage.local.get(["baseUrl", "apiKey", "rate"])) as Record<string, unknown>;
+  const raw = (await chrome.storage.local.get(["baseUrl", "apiKey", "rate", "followScroll"])) as Record<string, unknown>;
   const baseUrl = typeof raw.baseUrl === "string" && raw.baseUrl ? raw.baseUrl : DEFAULT_BASE_URL;
   const rate = typeof raw.rate === "number" && raw.rate > 0 ? raw.rate : DEFAULT_RATE;
-  const s: Settings = { baseUrl, rate };
+  const followScroll = typeof raw.followScroll === "boolean" ? raw.followScroll : DEFAULT_FOLLOW_SCROLL;
+  const s: Settings = { baseUrl, rate, followScroll };
   if (typeof raw.apiKey === "string" && raw.apiKey) s.apiKey = raw.apiKey;
   return s;
 }

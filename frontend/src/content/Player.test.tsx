@@ -5,6 +5,7 @@ import { installChromeStub } from "../test/chromeStub";
 import { initialPlayerState } from "../shared/protocol";
 import type { PlayerState } from "../shared/protocol";
 import { MINIMIZED_KEY, Player } from "./Player";
+import { setFollowResume, setFollowUi } from "./followStore";
 
 const URL_OK = "https://www.webtoons.com/en/fantasy/tower-of-god/ep-1/viewer?title_no=95&episode_no=3";
 const chapter = { chapterId: "t95-e3", title: "Tower Of God", episode: 3 };
@@ -97,5 +98,42 @@ describe("Player", () => {
     const sel = el.querySelector("select")!;
     await act(async () => { sel.value = "1.5"; sel.dispatchEvent(userEvent("change")); });
     expect(c.runtime.sendMessage).toHaveBeenCalledWith({ kind: "PLAYER_SET_RATE", rate: 1.5 });
+  });
+
+  it("Resume follow shows only when enabled and paused; click resumes", async () => {
+    const resume = vi.fn();
+    setFollowResume(resume);
+    const resumeBtn = () => [...el.querySelectorAll("button")].find((b) => b.textContent === "Resume follow");
+    await mount(initialPlayerState);
+    expect(resumeBtn()).toBeUndefined();
+    await act(async () => { setFollowUi({ enabled: true, paused: true }); });
+    expect(resumeBtn()).toBeDefined();
+    await act(async () => { resumeBtn()!.dispatchEvent(userEvent("click")); });
+    expect(resume).toHaveBeenCalledTimes(1);
+    await act(async () => { setFollowUi({ enabled: false, paused: true }); });
+    expect(resumeBtn()).toBeUndefined();
+    await act(async () => { setFollowUi({ enabled: true, paused: false }); });
+  });
+
+  it("+10s resumes follow and seeks", async () => {
+    const resume = vi.fn();
+    setFollowResume(resume);
+    await mount(initialPlayerState);
+    await act(async () => { btn("Forward 10 seconds")!.dispatchEvent(userEvent("click")); });
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(c.runtime.sendMessage).toHaveBeenCalledWith({ kind: "PLAYER_SEEK_BY", seconds: 10 });
+  });
+
+  it("untrusted +10s does not resume", async () => {
+    const resume = vi.fn();
+    setFollowResume(resume);
+    await mount(initialPlayerState);
+    trust.forced = false;
+    try {
+      await act(async () => { btn("Forward 10 seconds")!.click(); });
+    } finally {
+      trust.forced = true;
+    }
+    expect(resume).not.toHaveBeenCalled();
   });
 });

@@ -56,7 +56,7 @@ def _get_client():
 
         _client = anthropic.Anthropic(
             api_key=settings.ANTHROPIC_API_KEY.get_secret_value(),
-            max_retries=0,
+            max_retries=2,
             timeout=settings.LLM_TIMEOUT_SECONDS,
         )
     return _client

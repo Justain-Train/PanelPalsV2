@@ -87,3 +87,6 @@ screenshots/
 # Extension assets (override *.md / *.png above)
 !frontend/README.md
 !frontend/src/icons/*.png
+
+# Chapter cache (generated audio)
+cache/

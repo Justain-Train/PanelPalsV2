@@ -33,6 +33,7 @@ export function reducer(state: PlayerState, action: PlayerAction): PlayerState {
         positionMs: m.positionMs,
         bufferedMs: m.bufferedMs,
         activeLine: m.activeLine,
+        artPause: m.artPause ?? null,
         chunksReceived: m.chunksReceived,
         done: m.done,
       };

@@ -8,6 +8,7 @@ export interface LineTiming {
   kind: string;
   start_ms: number;
   end_ms: number;
+  art_pause_ms?: number;
 }
 
 export interface ChunkEvent {
@@ -58,6 +59,16 @@ export interface ActiveLine {
   bbox: BBox | null;
 }
 
+/** Silence before `toLine` (art skipped); positionMs/rate let the UI extrapolate. */
+export interface ArtPause {
+  toLine: ActiveLine;
+  startMs: number;
+  endMs: number;
+  positionMs: number;
+  rate: number;
+  playing: boolean;
+}
+
 export interface PlayerChapter {
   chapterId: string;
   title: string;
@@ -72,6 +83,7 @@ export interface PlayerState {
   durationKnownMs?: number;
   rate: number;
   activeLine: ActiveLine | null;
+  artPause?: ArtPause | null;
   chunksReceived: number;
   done: boolean;
   errorMessage?: string;
@@ -135,6 +147,7 @@ export interface OffscreenStatusMessage {
   positionMs: number;
   bufferedMs: number;
   activeLine: ActiveLine | null;
+  artPause?: ArtPause | null;
   chunksReceived: number;
   done: boolean;
   errorMessage?: string;

@@ -263,6 +263,7 @@ export class AudioEngine {
       positionMs: posMs,
       bufferedMs: this.bufferedEnd() * 1000,
       activeLine: active,
+      artPause: this.timeline.artPauseAt(posMs, this.rate, this.wantPlay && !this.audio.paused),
       chunksReceived: this.chunks,
       done: this.done,
     };
