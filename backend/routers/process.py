@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field, replace
-from typing import Awaitable, Callable, List, Optional
+from typing import Awaitable, Callable, Dict, List, Optional
 from PIL import Image
 from pydub import AudioSegment
 from fastapi import APIRouter, Depends, Request, UploadFile, File, Form, HTTPException, status
@@ -230,6 +230,7 @@ async def _apply_llm_routing(
 
     call_budgets = ()
     checks, cleaned, sorted_parts, speaker_labels, pause_labels = {}, {}, {}, {}, {}
+    splits: Dict[str, tuple] = {}
     try:
         # Run concurrently with separate budgets; the checker has priority and
         # gets one call per chunk it will send, the sorter gets the remainder.
@@ -250,6 +251,7 @@ async def _apply_llm_routing(
             asyncio.gather(*tasks), timeout=settings.LLM_TIMEOUT_SECONDS * 2,
         )
         (checks, cleaned), sorted_parts = results[0], results[1]
+        splits = getattr(cleaned, "splits", {})  # sound words OCR glued onto a dialogue line
         if speaker_items:
             speaker_labels, pause_labels = results[2]
     except asyncio.CancelledError:
@@ -368,6 +370,9 @@ async def _apply_llm_routing(
         else:
             b.text = text
             n_cleaned += 1
+            if key in splits:
+                word, position, tag = splits[key]
+                panel.setdefault("llm_split", []).append((b, word, tag, position))
     if final:
         drop_ids |= _remove_tbc(panels)
     # Speakers: only for final dialogue; bubbles without an answer are "unknown" (may inherit)
@@ -1116,6 +1121,27 @@ async def _prepare_range(
             at = next((i for i, d in enumerate(filtered_bubbles)
                        if d.bounding_box.top > line.bounding_box.top), len(filtered_bubbles))
             filtered_bubbles.insert(at, line)
+
+        # Sound word OCR glued onto a dialogue line: own impact line right before/after it
+        for b, word, tag, position in panel.get("llm_split", []):
+            if budgets.impacts_left <= 0:
+                break
+            at = next((i for i, d in enumerate(filtered_bubbles) if d is b), None)
+            letters = re.sub(r"[^a-z]", "", word.lower())
+            if at is None or any(re.sub(r"[^a-z]", "", x.text.lower()) == letters for x in impact_lines):
+                continue  # line gone, or the same word already voiced from its own box
+            line = copy.copy(b)
+            line.text = word
+            line.audio_tags = [tag] if tag and settings.TTS_AUDIO_TAGS else []
+            line.standalone = True
+            line.is_impact = True
+            if use_speakers:
+                line.speaker = "impact"
+            filtered_bubbles.insert(at if position == "start" else at + 1, line)
+            impact_lines.append(line)
+            budgets.impacts_left -= 1
+            impacts_by_image[image_idx] = impacts_by_image.get(image_idx, 0) + 1
+            logger.info(f"🔊 Impact '{word}' split from dialogue in panel {image_idx}")
 
         if skip_first and k == 0:
             filtered_bubbles[:] = [b for b in filtered_bubbles if panel["raw_idx"].get(id(b)) not in skip_first]
