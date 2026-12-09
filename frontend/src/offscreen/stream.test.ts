@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startChapterStream } from "./stream";
 import type { StreamEvent } from "../shared/protocol";
 
@@ -162,6 +162,74 @@ describe("startChapterStream", () => {
         expect(calls.filter((c) => c.url.endsWith("/lookup")).length).toBe(1);
         expect(calls.some((c) => c.url.endsWith("/process/chapter/stream"))).toBe(false);
       });
+    });
+  });
+});
+
+describe("stream failure modes", () => {
+  const chunk = '{"type":"chunk","index":0,"audio_b64":"","duration_ms":1,"lines":[]}';
+  const base = (extra: Partial<Parameters<typeof startChapterStream>[0]> = {}) => ({
+    baseUrl: "http://h", chapterId: "c", imageUrls: ["https://img.pstatic.net/0"],
+    signal: new AbortController().signal, onEvent: () => undefined, ...extra,
+  });
+  /** Body that never yields; errors when the request signal aborts (like a real fetch body). */
+  const stalledBody = (init?: RequestInit) =>
+    new Response(new ReadableStream({
+      start(c) { init?.signal?.addEventListener("abort", () => c.error(init.signal!.reason)); },
+    }), { status: 200 });
+  const hangUntilAbort = (init?: RequestInit) =>
+    new Promise<Response>((_, rej) => init?.signal?.addEventListener("abort", () => rej(init.signal!.reason)));
+  const router = (lookup: (i?: RequestInit) => Response | Promise<Response>, upload: (i?: RequestInit) => Response | Promise<Response>) =>
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.startsWith("https://img.pstatic.net/")) return new Response("x");
+      return url.endsWith("/lookup") ? lookup(init) : upload(init);
+    }));
+
+  it("upload body ending without done -> Lost connection", async () => {
+    router(() => new Response("{}", { status: 404 }), () => ndjson([chunk]));
+    await expect(startChapterStream(base())).rejects.toThrow("Lost connection to the server");
+  });
+
+  it("cached replay ending without done -> Lost connection", async () => {
+    router(() => ndjson([chunk]), () => ndjson(['{"type":"done","chunk_count":0,"duration_ms":0}']));
+    await expect(startChapterStream(base())).rejects.toThrow("Lost connection to the server");
+  });
+
+  it("normal done resolves", async () => {
+    router(() => new Response("{}", { status: 404 }), () => ndjson([chunk, '{"type":"done","chunk_count":1,"duration_ms":0}']));
+    await expect(startChapterStream(base())).resolves.toBeUndefined();
+  });
+
+  describe("idle watchdog", () => {
+    beforeEach(() => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] }); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it("stalled body for 60s -> Server stopped responding", async () => {
+      router(() => new Response("{}", { status: 404 }), (i) => stalledBody(i));
+      const p = startChapterStream(base());
+      const assertion = expect(p).rejects.toThrow("Server stopped responding");
+      await vi.advanceTimersByTimeAsync(60_001);
+      await assertion;
+    });
+
+    it("no response headers for 60s -> Server stopped responding", async () => {
+      router(() => new Response("{}", { status: 404 }), (i) => hangUntilAbort(i));
+      const p = startChapterStream(base());
+      const assertion = expect(p).rejects.toThrow("Server stopped responding");
+      await vi.advanceTimersByTimeAsync(60_001);
+      await assertion;
+    });
+
+    it("user abort during stall surfaces as abort, not idle/lost", async () => {
+      router(() => new Response("{}", { status: 404 }), (i) => stalledBody(i));
+      const ac = new AbortController();
+      const p = startChapterStream(base({ signal: ac.signal }));
+      const result = p.then(() => "ok", (e: unknown) => e as { name?: string; message?: string });
+      await vi.advanceTimersByTimeAsync(1000);
+      ac.abort();
+      const err = (await result) as { name?: string; message?: string };
+      expect(err.name).toBe("AbortError");
+      expect(err.message).not.toMatch(/Server stopped|Lost connection/);
     });
   });
 });

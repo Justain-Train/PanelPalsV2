@@ -8,7 +8,7 @@ import {
   type PlayerStateMessage,
 } from "../shared/protocol";
 import { sanitizePanelUrls } from "../shared/panelUrls";
-import { ensureOffscreenDocument } from "./offscreenDoc";
+import { ensureOffscreenDocument, offscreenDocumentExists } from "./offscreenDoc";
 import { createRetryGuard, TOO_MANY_RETRIES_ERROR } from "./retryGuard";
 import { createProgressSaver, getStartMs } from "./progress";
 import { BASE_URL_ERROR, getSettings, isBaseUrlAllowed, saveSettings } from "./settings";
@@ -18,6 +18,7 @@ export const STATE_KEY = "playerState";
 export const PLAY_ID_KEY = "playId";
 export const PANELS_ERROR = "Couldn't find this episode's panels";
 export const UNSUPPORTED_PAGE_ERROR = "Open a Webtoon episode to listen";
+export const PAUSED_NO_PLAYER_MESSAGE = "Paused – press play to continue";
 
 const UI_KINDS = new Set([
   "PLAYER_PLAY",
@@ -42,6 +43,10 @@ interface PanelsReply {
   urls: string[];
 }
 
+function isLive(status: PlayerState["status"]): boolean {
+  return status === "loading" || status === "buffering" || status === "playing";
+}
+
 export function createOrchestrator() {
   let state: PlayerState = { ...initialPlayerState };
   const saver = createProgressSaver();
@@ -56,6 +61,12 @@ export function createOrchestrator() {
       if (saved && typeof saved === "object") state = reducer(state, { type: "HYDRATE", state: saved as PlayerState });
       const id = r[PLAY_ID_KEY];
       if (typeof id === "number" && Number.isFinite(id)) playId = id;
+      if (isLive(state.status) || state.status === "paused") {
+        // Offscreen doc may have been closed (idle timeout / browser restart) while we were asleep
+        if (!(await offscreenDocumentExists().catch(() => true))) {
+          dispatch({ type: "PAUSED_NO_PLAYER", message: PAUSED_NO_PLAYER_MESSAGE });
+        }
+      }
     } catch (e) {
       console.error("PanelPals state rehydrate failed", e);
     }
@@ -85,17 +96,17 @@ export function createOrchestrator() {
     dispatch({ type: "STOPPED" });
   }
 
-  async function play(requestedTab?: number): Promise<void> {
+  async function play(requestedTab?: number, forceRestart = false): Promise<void> {
     if (playing) return;
     playing = true;
     try {
-      await playInner(requestedTab);
+      await playInner(requestedTab, forceRestart);
     } finally {
       playing = false;
     }
   }
 
-  async function playInner(requestedTab?: number): Promise<void> {
+  async function playInner(requestedTab?: number, forceRestart = false): Promise<void> {
     let tabId = requestedTab;
     if (tabId === undefined) {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -119,14 +130,15 @@ export function createOrchestrator() {
     const chapter = reply.chapter;
     const urls = sanitizePanelUrls(reply.urls);
     if (urls.length === 0) return dispatch({ type: "ERROR", message: PANELS_ERROR, tabId });
-    if (
-      state.chapter?.chapterId === chapter.chapterId &&
-      (state.status === "loading" || state.status === "buffering" || state.status === "playing")
-    ) {
-      return;
+    const sameChapter = state.chapter?.chapterId === chapter.chapterId;
+    let restart = forceRestart && sameChapter;
+    if (sameChapter && !restart && isLive(state.status) && !(await offscreenDocumentExists().catch(() => true))) {
+      restart = true; // state says active but the player is gone
     }
+    if (sameChapter && !restart && isLive(state.status)) return;
+    // A restart of a paused chapter skips the error cooldown, but the starts-per-minute cap always applies
     const verdict = retry.check(chapter.chapterId);
-    if (verdict === "cooldown") return;
+    if (verdict === "cooldown" && !restart) return;
     if (verdict === "limit") return dispatch({ type: "ERROR", message: TOO_MANY_RETRIES_ERROR, tabId });
     retry.recordStart(chapter.chapterId);
     if (state.status !== "idle") toOffscreen({ kind: "OFFSCREEN_STOP" });
@@ -155,16 +167,23 @@ export function createOrchestrator() {
     toOffscreen(cmd);
   }
 
+  /** True when state claims an active session but the offscreen document no longer exists. */
+  async function playerGone(): Promise<boolean> {
+    if (!state.chapter || (state.status !== "paused" && !isLive(state.status))) return false;
+    return !(await offscreenDocumentExists().catch(() => true));
+  }
+
   async function handleCommand(cmd: PlayerCommand, senderTabId?: number): Promise<PlayerState | void> {
     await ready;
     switch (cmd.kind) {
       case "PLAYER_GET_STATE":
         return state;
       case "PLAYER_PLAY":
-        return play(senderTabId ?? cmd.tabId);
+        return play(senderTabId ?? cmd.tabId, await playerGone());
       case "PLAYER_PAUSE":
         return toOffscreen({ kind: "OFFSCREEN_PAUSE" });
       case "PLAYER_RESUME":
+        if (await playerGone()) return play(state.tabId, true);
         return toOffscreen({ kind: "OFFSCREEN_RESUME" });
       case "PLAYER_SEEK_BY":
         return toOffscreen({ kind: "OFFSCREEN_SEEK_BY", seconds: cmd.seconds });

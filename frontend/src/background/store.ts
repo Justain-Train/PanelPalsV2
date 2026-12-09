@@ -11,6 +11,7 @@ export type PlayerAction =
   | { type: "OFFSCREEN_STATUS"; msg: OffscreenStatusMessage }
   | { type: "SET_RATE"; rate: number }
   | { type: "ERROR"; message: string; tabId?: number }
+  | { type: "PAUSED_NO_PLAYER"; message: string }
   | { type: "STOPPED" };
 
 export function reducer(state: PlayerState, action: PlayerAction): PlayerState {
@@ -52,6 +53,10 @@ export function reducer(state: PlayerState, action: PlayerAction): PlayerState {
         errorMessage: action.message,
         ...(action.tabId !== undefined ? { tabId: action.tabId } : {}),
       };
+    case "PAUSED_NO_PLAYER": {
+      const next: PlayerState = { ...state, status: "paused", errorMessage: action.message };
+      return next;
+    }
     case "STOPPED":
       return { ...initialPlayerState, rate: state.rate };
   }

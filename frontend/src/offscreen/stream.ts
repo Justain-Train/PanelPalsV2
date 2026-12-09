@@ -72,6 +72,7 @@ async function lookupCached(
   chapterId: string,
   blobs: Blob[],
   signal: AbortSignal,
+  touch: () => void = () => {},
 ): Promise<ReadableStream<Uint8Array> | null> {
   try {
     const hashes = await Promise.all(blobs.map(sha256Hex));
@@ -84,10 +85,12 @@ async function lookupCached(
         body: JSON.stringify({ chapter_id: chapterId, image_hashes: hashes }),
         signal,
       });
+      touch();
       if (res.status === 200 && res.body) return res.body;
       if (res.status === 202 && Date.now() < deadline) {
         // Another request is building this chapter: wait for it instead of paying twice
         await abortableSleep(LOOKUP_RETRY_MS, signal);
+        touch();
         continue;
       }
       if (res.status !== 404 && res.status !== 202) {
@@ -102,42 +105,90 @@ async function lookupCached(
   }
 }
 
-export async function startChapterStream(opts: StreamOptions): Promise<void> {
-  const { baseUrl, apiKey, chapterId, signal, onEvent } = opts;
-  const imageUrls = sanitizePanelUrls(opts.imageUrls);
-  if (imageUrls.length === 0) throw new Error("No valid panel images");
-  const blobs = await fetchImages(imageUrls, signal);
-  signal.throwIfAborted();
+export const STREAM_IDLE_TIMEOUT_MS = 60000;
+export const LOST_CONNECTION_ERROR = "Lost connection to the server";
+export const IDLE_TIMEOUT_ERROR = "Server stopped responding";
 
-  const base = baseUrl.replace(/\/+$/, "");
-  const headers: Record<string, string> = {};
-  if (apiKey) headers["X-API-Key"] = apiKey;
-
-  const cached = await lookupCached(base, headers, chapterId, blobs, signal);
-  if (cached) {
-    for await (const ev of readNdjson(cached)) {
-      signal.throwIfAborted();
-      onEvent(ev);
-    }
-    return;
+/** Feed events to onEvent; throws if the body ends without a done/error event. */
+async function consume(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  touch: () => void,
+  onEvent: (e: StreamEvent) => void,
+): Promise<void> {
+  const watched = body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        touch();
+        controller.enqueue(chunk);
+      },
+    }),
+  );
+  let finished = false;
+  for await (const ev of readNdjson(watched)) {
+    signal.throwIfAborted();
+    if (ev.type === "done" || ev.type === "error") finished = true;
+    onEvent(ev);
   }
   signal.throwIfAborted();
+  if (!finished) throw new Error(LOST_CONNECTION_ERROR);
+}
 
-  const form = new FormData();
-  form.append("chapter_id", chapterId);
-  blobs.forEach((b, i) => form.append("images", b, `panel-${i}`));
+export async function startChapterStream(opts: StreamOptions): Promise<void> {
+  const { baseUrl, apiKey, chapterId, onEvent } = opts;
+  const imageUrls = sanitizePanelUrls(opts.imageUrls);
+  if (imageUrls.length === 0) throw new Error("No valid panel images");
+  const blobs = await fetchImages(imageUrls, opts.signal);
+  opts.signal.throwIfAborted();
 
-  const res = await fetch(`${base}/process/chapter/stream`, {
-    method: "POST",
-    body: form,
-    headers,
-    signal,
-  });
-  if (res.status !== 200) throw new Error(await describeHttpError(res));
-  if (!res.body) throw new Error("Server returned an empty response");
+  const ctl = new AbortController();
+  const signal = ctl.signal;
+  const onUserAbort = () => ctl.abort(opts.signal.reason);
+  opts.signal.addEventListener("abort", onUserAbort, { once: true });
+  let idleHit = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const touch = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      idleHit = true;
+      ctl.abort();
+    }, STREAM_IDLE_TIMEOUT_MS);
+  };
 
-  for await (const ev of readNdjson(res.body)) {
+  try {
+    touch();
+    const base = baseUrl.replace(/\/+$/, "");
+    const headers: Record<string, string> = {};
+    if (apiKey) headers["X-API-Key"] = apiKey;
+
+    const cached = await lookupCached(base, headers, chapterId, blobs, signal, touch);
+    if (cached) {
+      touch();
+      return await consume(cached, signal, touch, onEvent);
+    }
     signal.throwIfAborted();
-    onEvent(ev);
+
+    const form = new FormData();
+    form.append("chapter_id", chapterId);
+    blobs.forEach((b, i) => form.append("images", b, `panel-${i}`));
+
+    touch();
+    const res = await fetch(`${base}/process/chapter/stream`, {
+      method: "POST",
+      body: form,
+      headers,
+      signal,
+    });
+    touch();
+    if (res.status !== 200) throw new Error(await describeHttpError(res));
+    if (!res.body) throw new Error("Server returned an empty response");
+
+    await consume(res.body, signal, touch, onEvent);
+  } catch (e) {
+    if (idleHit && !opts.signal.aborted) throw new Error(IDLE_TIMEOUT_ERROR);
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    opts.signal.removeEventListener("abort", onUserAbort);
   }
 }

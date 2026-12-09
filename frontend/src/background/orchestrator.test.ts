@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { installChromeStub } from "../test/chromeStub";
 import { createOrchestrator } from "./orchestrator";
+import { TOO_MANY_RETRIES_ERROR } from "./retryGuard";
 import { saveProgress } from "./progress";
 import { saveSettings } from "./settings";
 
@@ -264,6 +265,69 @@ describe("orchestrator", () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+  });
+
+  describe("offscreen doc gone", () => {
+    const paused = { status: "paused", chapter, positionMs: 4200, tabId: 5, rate: 1 };
+    const docExists = (v: boolean) => c.offscreen.hasDocument.mockImplementation(async () => v);
+
+    it("RESUME with doc missing restarts via OFFSCREEN_PLAY with saved startMs", async () => {
+      await saveProgress("t1-e2", 4200);
+      c.storage.session.data.playerState = paused;
+      docExists(true);
+      const o = createOrchestrator();
+      await o.ready;
+      docExists(false);
+      await send(o, { kind: "PLAYER_RESUME" });
+      expect(sent("OFFSCREEN_RESUME")).toHaveLength(0);
+      expect(sent("OFFSCREEN_PLAY")[0]).toMatchObject({ chapterId: "t1-e2", startMs: 4200 });
+    });
+
+    it("RESUME with doc present sends OFFSCREEN_RESUME", async () => {
+      c.storage.session.data.playerState = paused;
+      docExists(true);
+      const o = createOrchestrator();
+      await send(o, { kind: "PLAYER_RESUME" });
+      expect(sent("OFFSCREEN_RESUME")).toHaveLength(1);
+      expect(sent("OFFSCREEN_PLAY")).toHaveLength(0);
+    });
+
+    it("PLAY same chapter while 'playing' but doc missing restarts", async () => {
+      docExists(true);
+      const o = createOrchestrator();
+      await send(o, { kind: "PLAYER_PLAY", tabId: 5 });
+      expect(sent("OFFSCREEN_PLAY")).toHaveLength(1);
+      docExists(false);
+      await send(o, { kind: "PLAYER_PLAY", tabId: 5 });
+      expect(sent("OFFSCREEN_PLAY")).toHaveLength(2);
+    });
+
+    it("more than 3 restarts in a minute -> TOO_MANY_RETRIES_ERROR", async () => {
+      docExists(true);
+      const o = createOrchestrator();
+      await send(o, { kind: "PLAYER_PLAY", tabId: 5 });
+      docExists(false);
+      for (let i = 0; i < 6; i++) await send(o, { kind: "PLAYER_PLAY", tabId: 5 });
+      expect(o.getState()).toMatchObject({ status: "error", errorMessage: TOO_MANY_RETRIES_ERROR });
+      expect(sent("OFFSCREEN_PLAY").length).toBeLessThanOrEqual(3);
+    });
+
+    it("rehydrate paused + no doc -> paused with message", async () => {
+      c.storage.session.data.playerState = paused;
+      docExists(false);
+      const o = createOrchestrator();
+      await o.ready;
+      expect(o.getState()).toMatchObject({ status: "paused", errorMessage: "Paused – press play to continue" });
+    });
+
+    it("rehydrate + doc exists leaves state unchanged", async () => {
+      c.storage.session.data.playerState = paused;
+      docExists(true);
+      const o = createOrchestrator();
+      await o.ready;
+      expect(o.getState().errorMessage).toBeUndefined();
+      expect(o.getState()).toMatchObject({ status: "paused", positionMs: 4200 });
     });
   });
 });

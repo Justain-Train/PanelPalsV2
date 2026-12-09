@@ -71,6 +71,9 @@ export function StatusLine(props: { state: PlayerState; onRetry: (e: Event) => v
       </div>
     );
   }
+  if (status === "paused" && props.state.errorMessage) {
+    return <div class="pp-status" role="status">{props.state.errorMessage}</div>;
+  }
   if (status === "ended") return <div class="pp-status" role="status">Finished</div>;
   return null;
 }

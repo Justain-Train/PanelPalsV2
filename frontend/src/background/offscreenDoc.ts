@@ -2,7 +2,7 @@ export const OFFSCREEN_URL = "src/offscreen.html";
 
 let inFlight: Promise<void> | null = null;
 
-async function exists(): Promise<boolean> {
+export async function offscreenDocumentExists(): Promise<boolean> {
   if (typeof chrome.offscreen?.hasDocument === "function") return chrome.offscreen.hasDocument();
   const ctxs = await chrome.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT" as chrome.runtime.ContextType] });
   return ctxs.length > 0;
@@ -12,7 +12,7 @@ async function exists(): Promise<boolean> {
 export function ensureOffscreenDocument(): Promise<void> {
   if (!inFlight) {
     inFlight = (async () => {
-      if (await exists()) return;
+      if (await offscreenDocumentExists()) return;
       await chrome.offscreen.createDocument({
         url: OFFSCREEN_URL,
         reasons: ["AUDIO_PLAYBACK" as chrome.offscreen.Reason],

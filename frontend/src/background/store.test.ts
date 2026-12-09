@@ -34,6 +34,13 @@ describe("reducer", () => {
     s = reducer(s, { type: "OFFSCREEN_STATUS", msg: status({}) });
     expect(s.errorMessage).toBeUndefined();
   });
+  it("PAUSED_NO_PLAYER sets paused + message; next OFFSCREEN_STATUS clears it", () => {
+    let s = reducer(initialPlayerState, { type: "PLAY_REQUESTED", chapter, tabId: 7, rate: 1 });
+    s = reducer(s, { type: "PAUSED_NO_PLAYER", message: "Paused – press play to continue" });
+    expect(s).toMatchObject({ status: "paused", errorMessage: "Paused – press play to continue", chapter });
+    s = reducer(s, { type: "OFFSCREEN_STATUS", msg: status({ status: "loading" }) });
+    expect(s.errorMessage).toBeUndefined();
+  });
   it("ERROR and STOPPED keep the rate", () => {
     const s0 = reducer(initialPlayerState, { type: "SET_RATE", rate: 2 });
     const e = reducer(s0, { type: "ERROR", message: "x", tabId: 3 });
