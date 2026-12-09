@@ -142,8 +142,7 @@ class TestVocal:
         audio_tags.tag_panel([far], [sigh], unattached=un)
         assert un == [sigh]
         lines = audio_tags.tag_only_lines(un)
-        assert len(lines) == 1 and lines[0].text == "" and lines[0].audio_tags == ["[sighs]"]
-        assert proc.apply_tags(proc.preprocess_text(lines[0].text), lines[0].audio_tags) == "[sighs] ..."
+        assert len(lines) == 1 and lines[0].text == "SIGH..." and lines[0].audio_tags == ["[sighs]"]
         assert sigh.text == "SIGH..."  # original untouched
 
     def test_repeats_one_tag(self):
@@ -152,7 +151,7 @@ class TestVocal:
 
     def test_yawn(self):
         line, = audio_tags.tag_only_lines([_box("YAWN")])
-        assert line.audio_tags == ["[yawns]"]
+        assert line.audio_tags == ["[exhales]"] and line.text == "YAWN..."
 
     def test_attached_sigh_stays_tag(self):
         sigh = _box("SIGH", x=50)
@@ -164,10 +163,10 @@ class TestVocal:
     def test_attached_yawn_stays_tag(self):
         near = _box("Hello there", x=0)
         audio_tags.tag_panel([near], [_box("YAWN", x=50)])
-        assert near.audio_tags == ["[yawns]"]
+        assert near.audio_tags == ["[exhales]"]
 
     def test_real_words_and_other_cues_not_tag_only(self):
-        assert audio_tags.tag_only_lines([_box("YAWN loudly now"), _box("SOB")]) == []
+        assert audio_tags.tag_only_lines([_box("YAWN loudly now")]) == []
 
     @pytest.mark.parametrize("text", ["SIGH", "YAWN", "SIGH SIGH"])
     def test_no_sfx_cue(self, text):
@@ -193,7 +192,7 @@ class TestLlmVoiceTag:
         un = []
         audio_tags.tag_panel(p["dialogue"], [b], max_distance=100, unattached=un, extra_tags=voice)
         line, = audio_tags.tag_only_lines(un, voice)
-        assert line.audio_tags == ["[sighs]"] and line.text == ""
+        assert line.audio_tags == ["[sighs]"] and line.text == "PHEW..."
         assert proc._llm_prompt_cues(p, 0, [b]) == []
 
     @pytest.mark.asyncio
@@ -262,7 +261,7 @@ class TestTagOnlyLinesElevenLabsSafe:
 
     def test_sound_tag_only_gets_ellipsis(self):
         assert audio_tags.apply_tags("", ["[sighs]"]) == "[sighs] ..."
-        assert audio_tags.apply_tags("", ["[shouting]", "[sighs]", "[yawns]"]) == "[sighs] [yawns] ..."
+        assert audio_tags.apply_tags("", ["[shouting]", "[sighs]", "[exhales]"]) == "[sighs] [exhales] ..."
 
     def test_delivery_only_dropped(self):
         assert audio_tags.apply_tags("", ["[shouting]"]) == ""

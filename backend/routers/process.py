@@ -1093,14 +1093,20 @@ async def _prepare_range(
         background_bubbles = [b for b in background_bubbles if id(b) not in voiced_ids]
 
         # Sound words (SOB, GIGGLE...) in or next to dialogue → audio tags.
-        # Lone sighs/yawns (and LLM-tagged vocal sounds) with no neighbour become tag-only TTS lines.
+        # Lone vocal sounds (SIGH, GASP...) with no neighbour are voiced as their own capped line.
         if settings.TTS_AUDIO_TAGS:
             unattached = []
             llm_voice = panel.get("llm_voice", {})
             tag_panel(filtered_bubbles, background_bubbles, unattached=unattached, extra_tags=llm_voice)
             for line in tag_only_lines(unattached, llm_voice):
+                if budgets.impacts_left <= 0:
+                    break
+                budgets.impacts_left -= 1
+                impacts_by_image[image_idx] = impacts_by_image.get(image_idx, 0) + 1
+                line.standalone = True
+                line.is_impact = True
                 if use_speakers:
-                    line.speaker = "unknown"  # takes the neighbouring speaker
+                    line.speaker = "impact"
                 at = next((i for i, d in enumerate(filtered_bubbles)
                            if d.bounding_box.top > line.bounding_box.top), len(filtered_bubbles))
                 filtered_bubbles.insert(at, line)

@@ -28,14 +28,13 @@ CUE_TAGS: List[Tuple[re.Pattern, str]] = [
     (re.compile(r"(?:BW)?A?(?:HA){2,}H?|LAUGHS?|LAUGHING"), "[laughs]"),
     (re.compile(r"HEH|HE(?:HE)+H?|GIGGLES?|CHUCKLES?|SNICKERS?"), "[chuckles]"),
     (re.compile(r"SOBS?|WEEPS?|HIC"), "[crying]"),
-    (re.compile(r"SNIFF(?:LE)?S?"), "[sniffles]"),
+    (re.compile(r"SNIFF(?:LE)?S?"), "[crying]"),
     (re.compile(r"SIGHS?|HAA+"), "[sighs]"),
-    (re.compile(r"YAWNS?"), "[yawns]"),
+    (re.compile(r"YAWNS?"), "[exhales]"),
     (re.compile(r"GASPS?|STARTLED"), "[gasps]"),
     (re.compile(r"WHISPERS?|MURMURS?|MUTTERS?|MUMBLES?"), "[whispers]"),
     (re.compile(r"SHOUTS?|YELLS?"), "[shouting]"),
-    (re.compile(r"GROANS?"), "[groans]"),
-    (re.compile(r"SHIVERS?|TREMBLES?"), "[shivering]"),
+    (re.compile(r"GROANS?"), "[exhales]"),
     (re.compile(r"GULPS?"), "[gulps]"),
     (re.compile(r"SMIRKS?"), "[mischievously]"),
 ]
@@ -45,8 +44,8 @@ MAX_TAGS_PER_BUBBLE = 2
 # Tags that are themselves a sound. ElevenLabs rejects a line with no text
 # besides tags, so only these may stand alone (as "[sighs] ...").
 SOUND_TAGS = frozenset({
-    "[sighs]", "[yawns]", "[laughs]", "[chuckles]", "[crying]",
-    "[gasps]", "[groans]", "[gulps]", "[shivering]", "[sniffles]",
+    "[sighs]", "[laughs]", "[chuckles]", "[crying]",
+    "[gasps]", "[gulps]", "[exhales]",
 })
 
 # Max distance (pixels, between box centres) for a standalone sound word to
@@ -193,7 +192,6 @@ def tag_panel(kept: List, removed: List, max_distance: float = MAX_NEIGHBOUR_DIS
 
 
 VOICE_TAGS = frozenset(tag for _, tag in CUE_TAGS)
-_TAG_ONLY_TAGS = {"[sighs]", "[yawns]", "[sniffles]"}
 
 
 def valid_voice_tag(tag) -> Optional[str]:
@@ -201,25 +199,34 @@ def valid_voice_tag(tag) -> Optional[str]:
     return tag if isinstance(tag, str) and tag in VOICE_TAGS else None
 
 
+def vocal_word(text: str) -> Optional[str]:
+    """First whole letters-only token of the OCR text, runs collapsed, max 12 letters."""
+    for t in text.split() if isinstance(text, str) else []:
+        if re.fullmatch(r"[A-Za-z]+", re.sub(r"[^\w]", "", t)):
+            word = re.sub(r"(.)\1{2,}", r"\1\1", _letters(t))
+            return word if 1 <= len(word) <= IMPACT_MAX_LETTERS else None
+    return None
+
+
 def tag_only_lines(unattached: Sequence, extra_tags: Optional[Dict[int, List[str]]] = None) -> List:
     """
-    Copies of unattached sigh/yawn boxes (or boxes the LLM tagged) as tag-only
-    TTS lines: empty text, so the word itself is not spoken, just e.g. '[sighs]'.
+    Copies of unattached vocal-sound boxes (SIGH, GASP, SOB...; or boxes the LLM
+    tagged) as narrator lines: the OCR word voiced with its tag, e.g. '[sighs] SIGH...'.
+    Callers cap these against the impact budget.
     """
     lines = []
     for box in unattached:
-        tags = bubble_cue_tags(box.text)
-        if tags and not set(tags) <= _TAG_ONLY_TAGS:
-            continue
-        tags = tags or list((extra_tags or {}).get(id(box), []))
+        tags = bubble_cue_tags(box.text) or list((extra_tags or {}).get(id(box), []))
         tags = [t for t in tags if t in SOUND_TAGS]
-        if not tags:
+        word = vocal_word(box.text)
+        if not tags or not word:
             continue
+        tags = merge_tags([], tags)
         line = copy.copy(box)
-        line.text = ""
-        line.audio_tags = merge_tags([], tags)
+        line.text = word + ("!" if tags[0] in ("[gasps]", "[laughs]") else "...")
+        line.audio_tags = tags
         lines.append(line)
-        logger.info(f"🎭 Unattached '{box.text}' → tag-only line {line.audio_tags}")
+        logger.info(f"🎭 Unattached '{box.text}' → voiced line {tags} '{line.text}'")
     return lines
 
 

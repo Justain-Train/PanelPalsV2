@@ -585,6 +585,7 @@ class TestRouterVocalTags:
                    for i, (t, top) in enumerate(texts)]
         router_env.settings.TTS_AUDIO_TAGS = tags_on
         router_env.settings.SFX_ENABLED = True
+        router_env.settings.IMPACT_VOICE_MAX_PER_CHAPTER = 5
         voc = ("SIGH", "YAWN")
 
         def split(bs, w, h, image=None):
@@ -598,7 +599,7 @@ class TestRouterVocalTags:
             assert _post().status_code == 200
         return [r.text for r in router_env.captured["results"]], router_env.sfx_cls
 
-    @pytest.mark.parametrize("sigh,expected", [("SIGH", "[sighs] ..."), ("SIGH SIGH...", "[sighs] ..."), ("YAWN", "[yawns] ...")])
+    @pytest.mark.parametrize("sigh,expected", [("SIGH", "[sighs] SIGH"), ("SIGH SIGH...", "[sighs] SIGH"), ("YAWN", "[exhales] YAWN")])
     def test_lone_vocal_is_tag_only_in_reading_position(self, router_env, sigh, expected):
         texts, sfx_cls = self._run(router_env, [("Hello there", 10), (sigh, 700), ("Good bye", 1500)])
         assert texts == ["Hello there", expected, "Good bye"]

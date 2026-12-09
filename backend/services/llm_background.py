@@ -118,7 +118,7 @@ def _token_kind(tok: str) -> Optional[str]:
     w = re.sub(r"[^A-Za-z]", "", tok).upper()
     if not w or w in CONTEXT:
         return None
-    if cue_tag(w) or w in {"PANT", "HUFF", "GULP"}:
+    if cue_tag(w) or w in {"PANT", "HUFF", "GULP", "SHIVER", "SHIVERS", "TREMBLE", "TREMBLES"}:
         return "vocal"
     if w in EATING or sfx_word(w):
         return "sfx"
