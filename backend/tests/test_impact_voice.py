@@ -122,7 +122,7 @@ def _run(router_env, impact_boxes=1, cap=15, tags=True, sfx=False, llm=True):
     s.IMPACT_VOICE_MAX_PER_CHAPTER, s.TTS_SENTENCE_CASE = cap, True
     s.LLM_MAX_CALLS_PER_REQUEST, s.LLM_MAX_ITEMS_PER_CALL = 3, 10
 
-    async def fake_route(panels):
+    async def fake_route(panels, *args, **kwargs):
         for p in panels:
             if p:
                 p["llm_impact"] = [(b, "BANG!", "[shouting]") for b in p["background"]][:impact_boxes]

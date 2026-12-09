@@ -12,13 +12,15 @@ def plan_chunks(lines: List[Any], first_max: int, max_lines: int) -> List[List[i
 
     Consecutive lines sharing an image_index form a panel. The first chunk
     holds whole panels up to `first_max` lines (a single larger panel becomes
-    the first chunk whole); later chunks hold whole panels up to `max_lines`
-    (a panel larger than that is its own chunk).
+    the first chunk whole). The cap ramps for chunk k as
+    min(max_lines, first_max * 2**k), e.g. 3, 6, 12, 20, 20, ... so each chunk
+    is synthesized while the previous one plays. A panel larger than the cap
+    is its own chunk.
 
     Args:
         lines: Objects with an `image_index` attribute, in reading order
         first_max: Max lines in the first chunk
-        max_lines: Max lines in every later chunk
+        max_lines: Ceiling for the ramped chunk cap
 
     Returns:
         List of chunks, each a list of indices into `lines`
@@ -33,12 +35,16 @@ def plan_chunks(lines: List[Any], first_max: int, max_lines: int) -> List[List[i
 
     chunks: List[List[int]] = []
     current: List[int] = []
+
+    def cap() -> int:
+        return min(max_lines, first_max * (2 ** min(len(chunks), 30)))
+
     for panel in panels:
-        limit = first_max if not chunks else max_lines
+        limit = cap()
         if current and len(current) + len(panel) > limit:
             chunks.append(current)
             current = []
-            limit = max_lines
+            limit = cap()
         current = current + panel
         if len(current) >= limit:
             chunks.append(current)

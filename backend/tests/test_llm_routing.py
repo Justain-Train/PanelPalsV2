@@ -272,7 +272,7 @@ class TestRouterLlmWiring:
         router_env.settings.SFX_ENABLED = True
         router_env.settings.AMBIENCE_ENABLED = False
 
-        async def fake_route(panels):
+        async def fake_route(panels, *args, **kwargs):
             return {id(b) for p in panels if p for b in p["background"]}
 
         with patch.object(proc, "llm_available", return_value=True), \
@@ -348,7 +348,7 @@ class TestSecurityCaps:
             closed.append(self.size)
             return orig_close(self)
 
-        async def fake_route(panels):
+        async def fake_route(panels, *args, **kwargs):
             seen.extend(panels)
             return set()
 

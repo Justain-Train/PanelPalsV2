@@ -331,7 +331,7 @@ class TestRouterVoiceIds:
                             new=lambda: TestRouterLlmWiring()._classifier([], True))
 
     def test_flag_off_no_voice_ids(self, router_env):
-        async def route(panels):
+        async def route(panels, *args, **kwargs):
             return set()
 
         with self._setup(router_env, False, True), self._clf(), \
@@ -351,7 +351,7 @@ class TestRouterVoiceIds:
         assert "voice_ids" not in router_env.captured["tts_kwargs"]
 
     def _run(self, router_env, sp1, sp2, adult_male="MALE"):
-        async def fake_route(panels):
+        async def fake_route(panels, *args, **kwargs):
             for p in panels:
                 if p:
                     assert p.get("speaker_item")
@@ -373,7 +373,7 @@ class TestRouterVoiceIds:
 
     def test_child_voice_used_when_set(self, router_env):
         router_env.settings.VOICE_CHILD_MALE = "KID"
-        async def fake_route(panels):
+        async def fake_route(panels, *args, **kwargs):
             for p in panels:
                 if p:
                     p["dialogue"][0].speaker = "child_male"

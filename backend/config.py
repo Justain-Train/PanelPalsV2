@@ -204,6 +204,10 @@ class Settings(BaseSettings):
         default=20, ge=1,
         description="Max lines per streamed chunk after the first (a larger panel is its own chunk)"
     )
+    STREAM_HEAD_IMAGES: int = Field(
+        default=10, ge=0,
+        description="Images prepared first in stream mode so audio starts sooner (0 = prepare everything at once)"
+    )
 
     # Audio Processing
     AUDIO_PAUSE_DURATION_MS: int = Field(

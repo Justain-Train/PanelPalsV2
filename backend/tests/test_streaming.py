@@ -38,6 +38,14 @@ class TestPlanChunks:
         assert len(chunks[0]) <= 3
         assert all(len(c) <= 5 for c in chunks[1:])
 
+    def test_ramp_sequence_single_line_panels(self):
+        chunks = plan_chunks(_lines([1] * 80), 3, 20)
+        assert [len(c) for c in chunks] == [3, 6, 12, 20, 20, 19]
+
+    def test_size_limits_follow_ramp(self):
+        chunks = plan_chunks(_lines([1] * 30), 2, 5)
+        assert [len(c) for c in chunks] == [2, 4, 5, 5, 5, 5, 4]
+
     def test_oversized_panel_stays_whole(self):
         lines = _lines([8, 1, 12])
         chunks = plan_chunks(lines, 3, 5)
