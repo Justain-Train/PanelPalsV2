@@ -1,0 +1,38 @@
+:root, :host {
+  --pp-bg: #ffffff;
+  --pp-surface: #f5f5f7;
+  --pp-text: #1b1b1f;
+  --pp-text-muted: #62626b;
+  --pp-border: #dcdce2;
+  --pp-accent: #5b4bdb;
+  --pp-accent-text: #ffffff;
+  --pp-danger: #b3261e;
+  --pp-focus: #5b4bdb;
+  --pp-radius: 14px;
+  --pp-radius-sm: 8px;
+  --pp-radius-pill: 999px;
+  --pp-space-1: 4px;
+  --pp-space-2: 8px;
+  --pp-space-3: 12px;
+  --pp-space-4: 16px;
+  --pp-shadow: 0 4px 16px rgba(0, 0, 0, 0.14);
+  --pp-font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --pp-text-xs: 12px;
+  --pp-text-sm: 13px;
+  --pp-text-md: 15px;
+  --pp-text-lg: 18px;
+}
+@media (prefers-color-scheme: dark) {
+  :root, :host {
+    --pp-bg: #1c1c21;
+    --pp-surface: #2a2a31;
+    --pp-text: #f1f1f4;
+    --pp-text-muted: #a4a4b0;
+    --pp-border: #3b3b44;
+    --pp-accent: #9a8cff;
+    --pp-accent-text: #14141a;
+    --pp-danger: #ff8a80;
+    --pp-focus: #b9afff;
+    --pp-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+  }
+}

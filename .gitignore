@@ -83,3 +83,7 @@ screenshots/
 
 # Generated sound-effect cache
 .cache/
+
+# Extension assets (override *.md / *.png above)
+!frontend/README.md
+!frontend/src/icons/*.png
