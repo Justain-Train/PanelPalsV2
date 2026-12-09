@@ -736,6 +736,9 @@ class PreparedChapter:
     last_chain: Optional[tuple] = None  # (speaker, panel) the speaker chain ended on
     chars_used: int = 0
     impacts_used: int = 0
+    # Section carry (set by _prepare_section; cumulative over all sections so far)
+    last_line_pos: Optional[tuple] = None  # (image_index, bbox) of the last committed line
+    art_used_total: int = 0
 
 
 @dataclass
@@ -1363,11 +1366,52 @@ async def _prepare_head(ocr: OcrData, k: int, budgets_head: ChapterBudgets, time
         ocr, 0, min(k + 1, n), budgets_head, final=False, timer=timer, commit_before=k)
 
 
-async def _prepare_tail(
-    ocr: OcrData, k: int, head_state: PreparedChapter, budgets_tail: ChapterBudgets, timer: StageTimer,
+async def _prepare_section(
+    ocr: OcrData, start: int, end: int, prev_state: PreparedChapter, budgets: ChapterBudgets,
+    final: bool, timer: StageTimer, sections_left: int = 1,
 ) -> PreparedChapter:
-    """Prepare images [k, n) after the head. Raises HTTPException when the chapter text
-    (head + tail) exceeds the TTS character cap."""
+    """Prepare images [start, end) after prev_state (head or an earlier section).
+
+    A non-final section also reads image `end` as lookahead (commit_before=end) and lists
+    the bubbles it merged in .consumed; the final section reads to `end` (the chapter's
+    end) and runs "to be continued" removal. budgets is shared across sections; this
+    section may use at most ceil(remaining / sections_left) LLM and speaker calls and the
+    unused part goes back to the pool. The result is usable as prev_state for the next section.
+    """
+    n = len(ocr.image_bytes_list)
+    prev_pos = prev_state.last_line_pos
+    if prev_pos is None and prev_state.lines:
+        prev_pos = (prev_state.lines[-1].image_index, prev_state.lines[-1].bbox)
+    art_used = max(prev_state.art_used_total, sum(line.art_pause_ms for line in prev_state.lines))
+
+    sections_left = max(1, sections_left)
+    pool_llm, pool_speaker = budgets.llm_calls, budgets.speaker_calls
+    cap_llm, cap_speaker = -(-pool_llm // sections_left), -(-pool_speaker // sections_left)
+    budgets.llm_calls, budgets.speaker_calls = cap_llm, cap_speaker
+    try:
+        prepared = await _prepare_range(
+            ocr, start, min(end, n) if final else min(end + 1, n), budgets,
+            prev_ctx=" ".join(prev_state.last_texts) or None, final=final,
+            line_offset=len(prev_state.lines), timer=timer,
+            commit_before=None if final else end,
+            skip_first=prev_state.consumed, seed_chain=prev_state.last_chain,
+            prev_line_pos=prev_pos, art_used_ms=art_used)
+    finally:
+        budgets.llm_calls += pool_llm - cap_llm
+        budgets.speaker_calls += pool_speaker - cap_speaker
+    if prepared.lines:
+        prepared.last_line_pos = (prepared.lines[-1].image_index, prepared.lines[-1].bbox)
+    else:
+        prepared.last_line_pos = prev_pos
+    if not prepared.last_texts:  # empty section: keep the neighbour context
+        prepared.last_texts = list(prev_state.last_texts)
+    prepared.art_used_total = art_used + sum(line.art_pause_ms for line in prepared.lines)
+    return prepared
+
+
+def _net_tail_budgets(head_state: PreparedChapter, budgets_tail: ChapterBudgets) -> None:
+    """Subtract what the head used from the tail budgets. Raises HTTPException when the
+    chapter text (head + tail) exceeds the TTS character cap. Call once, before the first tail section."""
     if budgets_tail.chars_left is not None:
         budgets_tail.chars_left -= head_state.chars_used
         if budgets_tail.chars_left < 0:
@@ -1376,13 +1420,51 @@ async def _prepare_tail(
                 detail=f"Chapter text exceeds {settings.TTS_MAX_CHARS_PER_CHAPTER} characters"
             )
     budgets_tail.impacts_left = max(0, budgets_tail.impacts_left - head_state.impacts_used)
-    return await _prepare_range(
-        ocr, k, len(ocr.image_bytes_list), budgets_tail,
-        prev_ctx=" ".join(head_state.last_texts) or None, final=True,
-        line_offset=len(head_state.lines), timer=timer,
-        skip_first=head_state.consumed, seed_chain=head_state.last_chain,
-        prev_line_pos=((head_state.lines[-1].image_index, head_state.lines[-1].bbox) if head_state.lines else None),
-        art_used_ms=sum(line.art_pause_ms for line in head_state.lines))
+
+
+async def _prepare_tail(
+    ocr: OcrData, k: int, head_state: PreparedChapter, budgets_tail: ChapterBudgets, timer: StageTimer,
+) -> PreparedChapter:
+    """Prepare images [k, n) after the head as one section (see _net_tail_budgets)."""
+    _net_tail_budgets(head_state, budgets_tail)
+    return await _prepare_section(
+        ocr, k, len(ocr.image_bytes_list), head_state, budgets_tail, True, timer)
+
+
+def _section_factories(
+    ocr: OcrData, k: int, head_state: PreparedChapter, budgets_tail: ChapterBudgets, timer: StageTimer,
+) -> list:
+    """Factories (prev part -> PreparedChapter) for the tail images [k, n), in sections of
+    STREAM_SECTION_IMAGES images (0 = one section). Each OCRs its images plus one lookahead
+    image. The first nets the head's usage out of budgets_tail."""
+    n = len(ocr.image_bytes_list)
+    size = int(settings.STREAM_SECTION_IMAGES)
+    size = (n - k) if size <= 0 else size
+    bounds = [(s0, min(s0 + size, n)) for s0 in range(k, n, size)]
+    total = len(bounds)
+    ocr_done = [k + 1]  # images [0, k] are already OCR'd
+
+    def make(i: int, start: int, end: int):
+        async def factory(prev: PreparedChapter) -> PreparedChapter:
+            final = i == total - 1
+            t0 = time.perf_counter()
+            await _ocr_range(ocr, ocr_done[0], min(end + 1, n) if not final else n, timer,
+                             lap="tail_ocr" if total == 1 else f"section_{i}_ocr")
+            ocr_done[0] = max(ocr_done[0], end + 1)
+            if total == 1:  # whole tail in one section
+                result = await _prepare_tail(ocr, start, prev, budgets_tail, timer)
+            else:
+                if i == 0:
+                    _net_tail_budgets(head_state, budgets_tail)
+                result = await _prepare_section(
+                    ocr, start, end, prev, budgets_tail, final, timer, sections_left=total - i)
+            timer.lap(f"section_{i}_prep")
+            logger.info(f"Section {i + 1}/{total}: images {start}-{end - 1} prepared in "
+                        f"{time.perf_counter() - t0:.2f}s")
+            return result
+        return factory
+
+    return [make(i, a, b) for i, (a, b) in enumerate(bounds)]
 
 
 async def _tts_lines(prepared: PreparedChapter, start: int, end: int, limiter: asyncio.Semaphore) -> List[TTSResult]:
@@ -1664,16 +1746,18 @@ def _bbox_dict(box) -> Optional[dict]:
 
 async def _stream_events(
     request: Optional[Request], prepared: PreparedChapter,
-    tail_factory: Optional[Callable[[], Awaitable[PreparedChapter]]] = None,
+    tail_factory=None,
     tail_timer: Optional[StageTimer] = None,
     check_disconnect: bool = True,
 ):
     """Yield NDJSON events: one per audio chunk, then done (or error).
 
     TTS for every line of a part starts at once on a shared limiter; chunks are
-    awaited in order. With tail_factory (head/tail split; the tail task starts when iteration begins) the head's chunks go out
-    first, then the tail is awaited, planned and emitted with chunk and line
-    numbering continuing. Sound effects and ambience are not mixed in stream mode.
+    awaited in order. tail_factory is one zero-argument factory (the whole tail) or a list of
+    section factories, each called with the previous part and returning the next PreparedChapter.
+    Prep of the first section starts when iteration begins; prep of section i+1 starts as section
+    i's TTS begins (lookahead of exactly one). Chunk and line numbering continue across parts;
+    the chunk ramp restarts per part. Sound effects and ambience are not mixed in stream mode.
     """
     chapter_id = prepared.chapter_id
     limiter = asyncio.Semaphore(max(1, int(settings.ELEVENLABS_MAX_PARALLEL_REQUESTS)))
@@ -1685,16 +1769,27 @@ async def _stream_events(
     offset = 0  # lines in earlier parts
     first_chunk_ms: Optional[int] = None
     tail_task: Optional["asyncio.Task"] = None
+    if tail_factory is None:
+        factories: list = []
+    elif isinstance(tail_factory, (list, tuple)):
+        factories = list(tail_factory)
+    else:
+        single = tail_factory
+
+        async def _single(_prev: PreparedChapter) -> PreparedChapter:
+            return await single()
+        factories = [_single]
     try:
-        if tail_factory is not None:
-            tail_task = asyncio.create_task(tail_factory())
-        for stage in range(2 if tail_task is not None else 1):
+        for stage in range(len(factories) + 1):
             if stage == 0:
                 part = prepared
             else:
                 part = await tail_task
+                tail_task = None
                 if tail_timer is not None:
                     prepared.timer.stages["tail_prep"] = tail_timer.total
+            if stage < len(factories):
+                tail_task = asyncio.create_task(factories[stage](part))
             lines = part.lines
             bubble_count += part.bubble_count
             plan = plan_chunks(lines, settings.STREAM_FIRST_CHUNK_LINES, settings.STREAM_MAX_CHUNK_LINES)
@@ -2012,11 +2107,7 @@ async def process_chapter_stream(
             prepared = await _prepare_head(ocr, k, budgets_head, timer)
             timer.lap("head_prep")
             tail_timer = StageTimer()
-
-            async def tail_factory() -> PreparedChapter:
-                # Rest of the chapter is OCR'd while chunk 0 plays
-                await _ocr_range(ocr, k + 1, len(ocr.image_bytes_list), tail_timer, lap="tail_ocr")
-                return await _prepare_tail(ocr, k, prepared, budgets_tail, tail_timer)
+            tail_factory = _section_factories(ocr, k, prepared, budgets_tail, tail_timer)
         elif pre.get("ocr") is not None:
             ocr = pre["ocr"]
             await _ocr_range(ocr, 0, len(ocr.image_bytes_list), timer)

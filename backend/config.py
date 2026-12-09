@@ -208,6 +208,16 @@ class Settings(BaseSettings):
         default=10, ge=0,
         description="Images prepared first in stream mode so audio starts sooner (0 = prepare everything at once)"
     )
+    STREAM_SECTION_IMAGES: int = Field(
+        default=20, ge=0, le=200,
+        description="Images per section when preparing the rest of a streamed chapter (0 = one section; 1-4 become 5)"
+    )
+
+    @field_validator("STREAM_SECTION_IMAGES")
+    @classmethod
+    def _min_section_size(cls, v: int) -> int:
+        # Tiny sections send each lookahead image's text to the LLM again; keep sections meaningful
+        return 5 if 0 < v < 5 else v
 
     # Chapter cache (finished stream results, replayed without any paid calls; off by default)
     CACHE_ENABLED: bool = Field(
