@@ -123,6 +123,29 @@ class AudioStitcher:
         Raises:
             ValueError: If tts_results is empty or the format is unsupported
         """
+        output_bytes, duration_ms, _ = self.stitch_with_timeline(
+            tts_results, output_format, ambience=ambience
+        )
+        return output_bytes, duration_ms
+
+    def stitch_with_timeline(
+        self,
+        tts_results: List[TTSResult],
+        output_format: str = "mp3",
+        ambience: Optional[Sequence[Tuple[int, int, AudioSegment]]] = None,
+    ) -> Tuple[bytes, int, List[Optional[Tuple[int, int]]]]:
+        """
+        Stitch like `stitch_audio_clips_with_duration` and also return a timeline.
+
+        Returns:
+            (audio bytes, duration in ms, timeline) where timeline has one entry
+            per clip in reading-order-sorted order: (start_ms, end_ms) of the
+            clip itself (excluding the pause before it), or None if an
+            optional clip was skipped as undecodable.
+
+        Raises:
+            ValueError: If tts_results is empty or the format is unsupported
+        """
         if not tts_results:
             raise ValueError("Cannot stitch empty list of TTS results")
 
@@ -318,7 +341,12 @@ class AudioStitcher:
         duration_ms = len(combined_audio)  # pydub duration is in milliseconds
         logger.info(f"Stitched audio: {len(output_bytes)} bytes, duration: {duration_ms / 1000:.2f}s")
 
-        return output_bytes, duration_ms
+        bytes_per_ms = frame_rate * sample_width * channels / 1000
+        timeline: List[Optional[Tuple[int, int]]] = [None] * len(sorted_results)
+        for (idx, _), (b_start, b_end) in zip(kept, part_bounds):
+            timeline[idx] = (round(b_start / bytes_per_ms), round(b_end / bytes_per_ms))
+
+        return output_bytes, duration_ms, timeline
     
     @staticmethod
     def _mix_ambience(

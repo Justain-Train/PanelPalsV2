@@ -83,3 +83,18 @@ def test_dynamic_pauses_default_off():
 @pytest.mark.unit
 def test_tts_neighbour_context_default_true():
     assert Settings.model_fields["TTS_NEIGHBOUR_CONTEXT"].default is True
+
+
+@pytest.mark.unit
+def test_stream_defaults():
+    s = Settings()
+    assert s.STREAM_ENABLED is False
+    assert s.STREAM_FIRST_CHUNK_LINES == 3
+    assert s.STREAM_MAX_CHUNK_LINES == 20
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("field", ["STREAM_FIRST_CHUNK_LINES", "STREAM_MAX_CHUNK_LINES"])
+def test_stream_chunk_lines_reject_zero(field):
+    with pytest.raises(Exception):
+        Settings(**{field: 0})

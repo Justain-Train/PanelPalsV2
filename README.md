@@ -93,6 +93,20 @@ Returns `audio/mpeg` with headers:
 
 Errors: `400` invalid input, `401` bad API key, `413` image too large, `429` rate limited (`Retry-After`), `500` processing failed, `503` service not configured.
 
+### `POST /chapter/stream` (opt-in)
+
+Under `/process`. Same form fields, auth and errors as `/process/chapter`, but returns `application/x-ndjson` (header `X-Chapter-ID`) so playback can start after the first chunk. Disabled (404) unless `STREAM_ENABLED=true`; chunk sizes come from `STREAM_FIRST_CHUNK_LINES` and `STREAM_MAX_CHUNK_LINES`. Validation and OCR errors keep their normal status; later failures arrive as an `error` event. Sound effects and ambience are not mixed in stream mode.
+
+One JSON object per line:
+
+| Event | Fields |
+|---|---|
+| `chunk` | `index`, `audio_b64` (MP3), `duration_ms`, `lines`: `[{line_index (1-based), image_index, bbox, kind, start_ms, end_ms}]` (offsets relative to the chunk start) |
+| `done` | `chunk_count`, `duration_ms`, `bubble_count`, `missing_lines` |
+| `error` | `message` (generic) |
+
+Concatenating the decoded chunks in order gives the chapter audio. Browsers calling the API may send `X-API-Key`; the `X-*` response headers are CORS-exposed.
+
 ### `GET /health`
 
 Liveness check. Service configuration flags are only included when `DEBUG=true`. Swagger UI is at `/docs` in debug mode only.

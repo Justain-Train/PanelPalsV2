@@ -191,6 +191,24 @@ class Settings(BaseSettings):
         description="Max LLM calls run concurrently within one request"
     )
 
+    # Chunked chapter streaming
+    STREAM_ENABLED: bool = Field(
+        default=False,
+        description="Enable POST /process/chapter/stream (NDJSON audio chunks)"
+    )
+    STREAM_FIRST_CHUNK_LINES: int = Field(
+        default=3, ge=1,
+        description="Max lines in the first streamed chunk (a single larger panel stays whole)"
+    )
+    STREAM_MAX_CHUNK_LINES: int = Field(
+        default=20, ge=1,
+        description="Max lines per streamed chunk after the first (a larger panel is its own chunk)"
+    )
+    STREAM_HEAD_IMAGES: int = Field(
+        default=10, ge=0,
+        description="Images prepared first in stream mode so audio starts sooner (0 = prepare everything at once)"
+    )
+
     # Audio Processing
     AUDIO_PAUSE_DURATION_MS: int = Field(
         default=700,
