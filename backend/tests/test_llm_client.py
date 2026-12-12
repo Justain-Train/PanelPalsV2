@@ -91,7 +91,7 @@ class TestParseResults:
         assert kwargs["max_tokens"] == 123
         assert kwargs["messages"] == [{"role": "user", "content": "content"}]
 
-    def test_client_built_with_no_retries_and_timeout(self, monkeypatch):
+    def test_client_built_with_bounded_retries_and_timeout(self, monkeypatch):
         import sys
         fake = MagicMock()
         monkeypatch.setitem(sys.modules, "anthropic", fake)
@@ -99,7 +99,7 @@ class TestParseResults:
         monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", SecretStr(SECRET))
         monkeypatch.setattr(settings, "LLM_TIMEOUT_SECONDS", 5.0)
         built = llm_client._get_client()
-        fake.Anthropic.assert_called_once_with(api_key=SECRET, max_retries=0, timeout=5.0)
+        fake.Anthropic.assert_called_once_with(api_key=SECRET, max_retries=2, timeout=5.0)
         assert llm_client._get_client() is built  # cached
         monkeypatch.setattr(llm_client, "_client", None)
 

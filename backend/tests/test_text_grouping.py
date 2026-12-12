@@ -335,3 +335,97 @@ def test_custom_center_shift():
     # center_shift no longer prevents multi-line merging
     assert len(bubbles) == 1
     assert bubbles[0].text == "Left Shift"
+
+
+# Letter-size (SFX) merge guard
+
+def _w(text, left, top, w, h):
+    return create_ocr_result(text, left, top, left + w, top + h)
+
+
+def _texts(bubbles):
+    return sorted(b.text for b in bubbles)
+
+
+def _line(words, left, top, h=24, wlen=60, gap=8):
+    out = []
+    for k, t in enumerate(words):
+        out.append(_w(t, left + k * (wlen + gap), top, wlen, h))
+    return out
+
+
+@pytest.mark.unit
+def test_sfx_panel_geometry_separates_big_lettering(grouper):
+    words = [
+        _w("JOLT", 0, -85, 437, 285),
+        _w("(", 3, 827, 162, 310),
+        _w("LICY", 75, 841, 402, 361),
+        _w("YOU", 512, 985, 108, 49),
+        _w("TWO", 485, 1044, 109, 49),
+        _w("!!", 592, 1053, 49, 43),
+    ]
+    bubbles = grouper.group_into_bubbles(words)
+    groups = sorted(b.text.replace(" ", "") for b in bubbles)
+    assert len(bubbles) == 3
+    assert "JOLT" in groups
+    assert any("LICY" in g and "YOU" not in g for g in groups)
+    assert any("YOU" in g and "TWO" in g and "!!" in g for g in groups)
+
+
+@pytest.mark.unit
+def test_big_exclamation_bridge_not_merged_into_speech(grouper):
+    words = [
+        _w("GULP", 100, 100, 400, 218),
+        _w("!", 510, 110, 60, 202),
+    ] + _line(["I", "CANNOT", "BELIEVE", "IT"], 100, 330)
+    bubbles = grouper.group_into_bubbles(words)
+    assert len(bubbles) == 2
+    assert any("GULP" in b.text and "!" in b.text and "BELIEVE" not in b.text for b in bubbles)
+
+
+@pytest.mark.unit
+def test_shouted_word_ratio_stays_in_bubble(grouper):
+    words = [
+        _w("DO", 100, 100, 60, 49),
+        _w("YOU'RE", 170, 90, 150, 80),
+        _w("SURE", 330, 100, 90, 49),
+    ]
+    bubbles = grouper.group_into_bubbles(words)
+    assert len(bubbles) == 1
+
+
+@pytest.mark.unit
+def test_clipped_small_line_stays_with_bubble(grouper):
+    words = _line(["THIS", "IS", "A", "LONG", "LINE"], 100, 100) + [
+        _w("tiny", 110, 128, 60, 10),
+        _w("words", 178, 128, 60, 10),
+    ]
+    bubbles = grouper.group_into_bubbles(words)
+    assert len(bubbles) == 1
+
+
+@pytest.mark.unit
+def test_small_punctuation_stays_attached(grouper):
+    words = _line(["WAIT", "FOR", "ME"], 100, 100) + [_w(".", 330, 118, 6, 6)]
+    bubbles = grouper.group_into_bubbles(words)
+    assert len(bubbles) == 1
+
+
+@pytest.mark.unit
+def test_words_are_close_without_ref_keeps_old_behaviour(grouper):
+    big = _w("BOOM", 100, 100, 200, 120)
+    small = _w("hi", 105, 225, 60, 24)
+    assert grouper._ref_text_height is None
+    assert grouper._words_are_close(big, small) is True
+    grouper._ref_text_height = 24
+    try:
+        assert grouper._words_are_close(big, small) is False
+    finally:
+        grouper._ref_text_height = None
+
+
+@pytest.mark.unit
+def test_ref_height_reset_after_grouping(grouper):
+    grouper.group_into_bubbles([_w("A", 0, 0, 20, 24)])
+    assert grouper._ref_text_height is None
+    assert grouper.group_into_bubbles([_w("12", 0, 0, 20, 24)]) is not None

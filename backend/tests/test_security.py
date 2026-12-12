@@ -157,3 +157,14 @@ def test_client_error_detail_hides_exception_outside_debug(monkeypatch):
     assert process.client_error_detail("OCR processing failed", RuntimeError("quota: 0 credits")) == "OCR processing failed"
     monkeypatch.setattr(process.settings, "DEBUG", True)
     assert "quota" in process.client_error_detail("OCR processing failed", RuntimeError("quota: 0 credits"))
+
+
+@pytest.mark.unit
+def test_enforce_request_limits_sets_client_id(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(settings, "RATE_LIMIT_PER_MINUTE", 0)
+    req = SimpleNamespace(state=SimpleNamespace(), client=SimpleNamespace(host="1.2.3.4"))
+    enforce_request_limits(req, ANONYMOUS)
+    assert req.state.client_id == "ip:1.2.3.4"
+    enforce_request_limits(req, "secret")
+    assert req.state.client_id.startswith("key:") and "secret" not in req.state.client_id

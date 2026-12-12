@@ -11,21 +11,30 @@ import asyncio
 import copy
 import io
 import re
+import threading
+import time
+import uuid
 from dataclasses import dataclass, field, replace
-from typing import Awaitable, Callable, List, Optional
+from typing import Awaitable, Callable, Dict, List, Optional
 from PIL import Image
 from pydub import AudioSegment
 from fastapi import APIRouter, Depends, Request, UploadFile, File, Form, HTTPException, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from backend.config import settings
 from backend.security import enforce_request_limits
 from backend.services.audio_tags import (
-    tag_panel, apply_tags, tag_only_lines, valid_voice_tag, impact_word, impact_tag,
+    tag_panel, apply_tags, tag_only_lines, valid_voice_tag, impact_word, impact_tag, scene_phrase,
 )
 from backend.services.timing import StageTimer
 from backend.services.streaming import plan_chunks
+from backend.services import art_pauses
+from backend.services.chapter_cache import (
+    ChapterCache, PARTIAL_STALE_SECONDS, cache_key, image_digests, pipeline_fingerprint,
+)
+from backend.services.chapter_build import BuildBusy, ClientBusy, start_build
+from backend.services.ocr_cache import OcrCache, ocr_fingerprint, ocr_key
 from backend.services.sfx import (
     detect_sfx, strip_dialogue_sfx, sfx_word, SoundEffectService, SfxCue, sanitize_prompt,
 )
@@ -221,6 +230,7 @@ async def _apply_llm_routing(
 
     call_budgets = ()
     checks, cleaned, sorted_parts, speaker_labels, pause_labels = {}, {}, {}, {}, {}
+    splits: Dict[str, tuple] = {}
     try:
         # Run concurrently with separate budgets; the checker has priority and
         # gets one call per chunk it will send, the sorter gets the remainder.
@@ -241,6 +251,7 @@ async def _apply_llm_routing(
             asyncio.gather(*tasks), timeout=settings.LLM_TIMEOUT_SECONDS * 2,
         )
         (checks, cleaned), sorted_parts = results[0], results[1]
+        splits = getattr(cleaned, "splits", {})  # sound words OCR glued onto a dialogue line
         if speaker_items:
             speaker_labels, pause_labels = results[2]
     except asyncio.CancelledError:
@@ -302,10 +313,17 @@ async def _apply_llm_routing(
                     panel.setdefault("llm_voice", {}).setdefault(id(b), [p.voice_tag])
                 if p.kind != "sfx" or not p.text.split():
                     continue
-                if p.voice_impact and settings.IMPACT_VOICE_MAX_PER_CHAPTER > 0:
-                    word = impact_word(b.text, p.text)
+                if (p.voice_impact or p.scene_sound) and settings.IMPACT_VOICE_MAX_PER_CHAPTER > 0:
+                    if p.voice_impact:  # loudness follows the scene: "[shouting] BAM!" / "Slam!" / "Slam."
+                        word, tag = impact_word(b.text, p.text), impact_tag(p.impact_tag)
+                        if word and p.intensity in ("soft", "normal"):
+                            tag = None
+                            if p.intensity == "soft":
+                                word = word[:-1] + "."
+                    else:  # scene-setting, said calmly: "Step... step... step..."
+                        word, tag = scene_phrase(b.text, p.text), None
                     if word:  # narrator voices it; no clip for the same box
-                        panel.setdefault("llm_impact", []).append((b, word, impact_tag(p.impact_tag)))
+                        panel.setdefault("llm_impact", []).append((b, word, tag))
                         continue
                 token = re.sub(r"[^A-Za-z]", "", p.text.split()[0]).upper()
                 canon = sfx_word(token)
@@ -352,6 +370,9 @@ async def _apply_llm_routing(
         else:
             b.text = text
             n_cleaned += 1
+            if key in splits:
+                word, position, tag = splits[key]
+                panel.setdefault("llm_split", []).append((b, word, tag, position))
     if final:
         drop_ids |= _remove_tbc(panels)
     # Speakers: only for final dialogue; bubbles without an answer are "unknown" (may inherit)
@@ -688,6 +709,7 @@ class PreparedLine:
     image_index: int
     bbox: object
     kind: str  # "dialogue" | "narration" | "impact"
+    art_pause_ms: int = 0  # silence for the art skipped since the previous line
 
 
 @dataclass
@@ -714,6 +736,9 @@ class PreparedChapter:
     last_chain: Optional[tuple] = None  # (speaker, panel) the speaker chain ended on
     chars_used: int = 0
     impacts_used: int = 0
+    # Section carry (set by _prepare_section; cumulative over all sections so far)
+    last_line_pos: Optional[tuple] = None  # (image_index, bbox) of the last committed line
+    art_used_total: int = 0
 
 
 @dataclass
@@ -725,6 +750,7 @@ class OcrData:
     image_bytes_list: List[bytes]
     image_heights: List[int]
     ocr_results: list
+    image_widths: List[int] = field(default_factory=list)
 
 
 async def _read_images(chapter_id: str, images: List[UploadFile], timer: StageTimer) -> OcrData:
@@ -750,6 +776,7 @@ async def _read_images(chapter_id: str, images: List[UploadFile], timer: StageTi
     max_image_bytes = settings.MAX_IMAGE_SIZE_MB * 1024 * 1024
     image_bytes_list = []
     image_heights = []
+    image_widths = []
     for idx, image_file in enumerate(images):
         try:
             image_bytes = await read_upload_limited(image_file, max_image_bytes)
@@ -778,6 +805,7 @@ async def _read_images(chapter_id: str, images: List[UploadFile], timer: StageTi
                 )
             image_bytes_list.append(image_bytes)
             image_heights.append(img.height)
+            image_widths.append(img.width)
 
         except HTTPException:
             raise
@@ -788,7 +816,44 @@ async def _read_images(chapter_id: str, images: List[UploadFile], timer: StageTi
                 detail=client_error_detail(f"Failed to read image {idx}", e)
             )
     timer.lap("read")
-    return OcrData(chapter_id, image_bytes_list, image_heights, [None] * len(image_bytes_list))
+    return OcrData(chapter_id, image_bytes_list, image_heights, [None] * len(image_bytes_list), image_widths)
+
+
+_ocr_cache: Optional[OcrCache] = None
+_ocr_cache_dir: Optional[str] = None
+_ocr_cache_lock = threading.Lock()
+
+
+def _get_ocr_cache() -> OcrCache:
+    global _ocr_cache, _ocr_cache_dir
+    with _ocr_cache_lock:
+        if _ocr_cache is None or _ocr_cache_dir != settings.CACHE_DIR:
+            if _ocr_cache is not None:
+                _ocr_cache.close()
+            _ocr_cache = OcrCache(settings.CACHE_DIR, settings.CACHE_MAX_BYTES, settings.CACHE_TTL_DAYS)
+            _ocr_cache_dir = settings.CACHE_DIR
+        return _ocr_cache
+
+
+def _ocr_cache_lookup(images: List[bytes]) -> tuple:
+    """Return (keys, cached results or None per image). Cache errors degrade to misses."""
+    fp = ocr_fingerprint()
+    keys = [ocr_key(img, fp) for img in images]
+    try:
+        cache = _get_ocr_cache()
+        return keys, [cache.get(k) for k in keys]
+    except Exception as e:
+        logger.warning(f"OCR cache lookup failed: {type(e).__name__}")
+        return keys, [None] * len(images)
+
+
+def _ocr_cache_store(keys: List[str], results: list) -> None:
+    try:
+        cache = _get_ocr_cache()
+        for k, r in zip(keys, results):
+            cache.put(k, r)  # empty results are never stored
+    except Exception as e:
+        logger.warning(f"OCR cache store failed: {type(e).__name__}")
 
 
 async def _ocr_range(ocr: OcrData, start: int, end: int, timer: StageTimer, lap: str = "ocr") -> None:
@@ -796,24 +861,44 @@ async def _ocr_range(ocr: OcrData, start: int, end: int, timer: StageTimer, lap:
     if start >= end:
         return
     ocr_service = get_ocr_service()
-    logger.info(f"Performing OCR on images [{start}, {end}) of {len(ocr.image_bytes_list)}")
-    try:
-        # Off the event loop so other requests keep being served
-        results = await asyncio.to_thread(ocr_service.detect_text_batch, ocr.image_bytes_list[start:end])
-        timer.lap(lap)
-    except Exception as e:
-        logger.error(f"OCR failed for chapter {ocr.chapter_id}: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=client_error_detail("OCR processing failed", e)
-        )
+    images = ocr.image_bytes_list[start:end]
+    use_cache = settings.CACHE_ENABLED is True
+    keys: List[str] = []
+    cached: list = [None] * len(images)
+    if use_cache:
+        keys, cached = await asyncio.to_thread(_ocr_cache_lookup, images)
+    miss_idx = [i for i, c in enumerate(cached) if c is None]
+    logger.info(
+        f"Performing OCR on images [{start}, {end}) of {len(ocr.image_bytes_list)}"
+        + (f" ({len(images) - len(miss_idx)} cached)" if use_cache else "")
+    )
+    fresh: list = []
+    if miss_idx:
+        try:
+            # Off the event loop so other requests keep being served
+            fresh = await asyncio.to_thread(ocr_service.detect_text_batch, [images[i] for i in miss_idx])
+            timer.lap(lap)
+        except Exception as e:
+            logger.error(f"OCR failed for chapter {ocr.chapter_id}: {e}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=client_error_detail("OCR processing failed", e)
+            )
 
-    if not results or len(results) != end - start:
-        logger.warning(f"No text detected in chapter {ocr.chapter_id}")
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No text detected in images. Please verify images contain readable text."
-        )
+        if not fresh or len(fresh) != len(miss_idx):
+            logger.warning(f"No text detected in chapter {ocr.chapter_id}")
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No text detected in images. Please verify images contain readable text."
+            )
+        if use_cache:
+            await asyncio.to_thread(_ocr_cache_store, [keys[i] for i in miss_idx], fresh)
+    else:
+        timer.lap(lap)
+
+    results = list(cached)
+    for i, r in zip(miss_idx, fresh):
+        results[i] = r
     ocr.ocr_results[start:end] = results
 
 
@@ -830,6 +915,11 @@ async def _prepare_chapter(chapter_id: str, images: List[UploadFile], timer: Sta
     Raises HTTPException for every client/config error; makes no TTS or SFX calls.
     """
     ocr = await _read_and_ocr(chapter_id, images, timer)
+    return await _prepare_from_ocr(ocr, timer)
+
+
+async def _prepare_from_ocr(ocr: OcrData, timer: StageTimer) -> PreparedChapter:
+    """Classify, route and preprocess a fully OCR'd chapter into TTS lines."""
     use_llm = llm_available()
     use_speakers = use_llm and settings.CHARACTER_VOICES_ENABLED is True
     use_pauses = settings.AUDIO_DYNAMIC_PAUSES_ENABLED is True
@@ -850,6 +940,8 @@ async def _prepare_range(
     commit_before: Optional[int] = None,
     skip_first: Optional[set] = None,
     seed_chain: Optional[tuple] = None,
+    prev_line_pos: Optional[tuple] = None,
+    art_used_ms: int = 0,
 ) -> PreparedChapter:
     """Group, classify, route and preprocess images [start, end) into TTS lines.
 
@@ -991,7 +1083,7 @@ async def _prepare_range(
                 continue
             line = copy.copy(b)
             line.text = word
-            line.audio_tags = [tag] if settings.TTS_AUDIO_TAGS else []
+            line.audio_tags = [tag] if tag and settings.TTS_AUDIO_TAGS else []
             line.standalone = True
             line.is_impact = True
             if use_speakers:
@@ -1004,14 +1096,20 @@ async def _prepare_range(
         background_bubbles = [b for b in background_bubbles if id(b) not in voiced_ids]
 
         # Sound words (SOB, GIGGLE...) in or next to dialogue → audio tags.
-        # Lone sighs/yawns (and LLM-tagged vocal sounds) with no neighbour become tag-only TTS lines.
+        # Lone vocal sounds (SIGH, GASP...) with no neighbour are voiced as their own capped line.
         if settings.TTS_AUDIO_TAGS:
             unattached = []
             llm_voice = panel.get("llm_voice", {})
             tag_panel(filtered_bubbles, background_bubbles, unattached=unattached, extra_tags=llm_voice)
             for line in tag_only_lines(unattached, llm_voice):
+                if budgets.impacts_left <= 0:
+                    break
+                budgets.impacts_left -= 1
+                impacts_by_image[image_idx] = impacts_by_image.get(image_idx, 0) + 1
+                line.standalone = True
+                line.is_impact = True
                 if use_speakers:
-                    line.speaker = "unknown"  # takes the neighbouring speaker
+                    line.speaker = "impact"
                 at = next((i for i, d in enumerate(filtered_bubbles)
                            if d.bounding_box.top > line.bounding_box.top), len(filtered_bubbles))
                 filtered_bubbles.insert(at, line)
@@ -1032,6 +1130,27 @@ async def _prepare_range(
             at = next((i for i, d in enumerate(filtered_bubbles)
                        if d.bounding_box.top > line.bounding_box.top), len(filtered_bubbles))
             filtered_bubbles.insert(at, line)
+
+        # Sound word OCR glued onto a dialogue line: own impact line right before/after it
+        for b, word, tag, position in panel.get("llm_split", []):
+            if budgets.impacts_left <= 0:
+                break
+            at = next((i for i, d in enumerate(filtered_bubbles) if d is b), None)
+            letters = re.sub(r"[^a-z]", "", word.lower())
+            if at is None or any(re.sub(r"[^a-z]", "", x.text.lower()) == letters for x in impact_lines):
+                continue  # line gone, or the same word already voiced from its own box
+            line = copy.copy(b)
+            line.text = word
+            line.audio_tags = [tag] if tag and settings.TTS_AUDIO_TAGS else []
+            line.standalone = True
+            line.is_impact = True
+            if use_speakers:
+                line.speaker = "impact"
+            filtered_bubbles.insert(at if position == "start" else at + 1, line)
+            impact_lines.append(line)
+            budgets.impacts_left -= 1
+            impacts_by_image[image_idx] = impacts_by_image.get(image_idx, 0) + 1
+            logger.info(f"🔊 Impact '{word}' split from dialogue in panel {image_idx}")
 
         if skip_first and k == 0:
             filtered_bubbles[:] = [b for b in filtered_bubbles if panel["raw_idx"].get(id(b)) not in skip_first]
@@ -1182,12 +1301,23 @@ async def _prepare_range(
         }
         line_voices = [voices.get(sp) or None for sp in final_speakers]
 
+    art_ms = []
+    art_prev = prev_line_pos  # (image_index, bbox) of the previous line; None for the chapter's first
+    # Chapter-wide budget so many tall images can't add hours of silence
+    art_left = max(0, int(settings.ART_PAUSE_MAX_TOTAL_SECONDS * 1000) - art_used_ms)
+    for m in line_meta:
+        a = art_pauses.art_pause_ms(art_prev, (m[0], m[1]), ocr.image_heights, ocr.image_widths)
+        a = min(a, art_left)
+        art_left -= a
+        art_ms.append(a)
+        art_prev = (m[0], m[1])
+
     return PreparedChapter(
         chapter_id=chapter_id,
         timer=timer,
         lines=[
-            PreparedLine(text=t, voice_id=v, pause=p, image_index=m[0], bbox=m[1], kind=m[2])
-            for t, v, p, m in zip(preprocessed_texts, line_voices, line_pauses, line_meta)
+            PreparedLine(text=t, voice_id=v, pause=p, image_index=m[0], bbox=m[1], kind=m[2], art_pause_ms=a)
+            for t, v, p, m, a in zip(preprocessed_texts, line_voices, line_pauses, line_meta, art_ms)
         ],
         speech_positions=speech_positions,
         final_speakers=final_speakers,
@@ -1236,11 +1366,52 @@ async def _prepare_head(ocr: OcrData, k: int, budgets_head: ChapterBudgets, time
         ocr, 0, min(k + 1, n), budgets_head, final=False, timer=timer, commit_before=k)
 
 
-async def _prepare_tail(
-    ocr: OcrData, k: int, head_state: PreparedChapter, budgets_tail: ChapterBudgets, timer: StageTimer,
+async def _prepare_section(
+    ocr: OcrData, start: int, end: int, prev_state: PreparedChapter, budgets: ChapterBudgets,
+    final: bool, timer: StageTimer, sections_left: int = 1,
 ) -> PreparedChapter:
-    """Prepare images [k, n) after the head. Raises HTTPException when the chapter text
-    (head + tail) exceeds the TTS character cap."""
+    """Prepare images [start, end) after prev_state (head or an earlier section).
+
+    A non-final section also reads image `end` as lookahead (commit_before=end) and lists
+    the bubbles it merged in .consumed; the final section reads to `end` (the chapter's
+    end) and runs "to be continued" removal. budgets is shared across sections; this
+    section may use at most ceil(remaining / sections_left) LLM and speaker calls and the
+    unused part goes back to the pool. The result is usable as prev_state for the next section.
+    """
+    n = len(ocr.image_bytes_list)
+    prev_pos = prev_state.last_line_pos
+    if prev_pos is None and prev_state.lines:
+        prev_pos = (prev_state.lines[-1].image_index, prev_state.lines[-1].bbox)
+    art_used = max(prev_state.art_used_total, sum(line.art_pause_ms for line in prev_state.lines))
+
+    sections_left = max(1, sections_left)
+    pool_llm, pool_speaker = budgets.llm_calls, budgets.speaker_calls
+    cap_llm, cap_speaker = -(-pool_llm // sections_left), -(-pool_speaker // sections_left)
+    budgets.llm_calls, budgets.speaker_calls = cap_llm, cap_speaker
+    try:
+        prepared = await _prepare_range(
+            ocr, start, min(end, n) if final else min(end + 1, n), budgets,
+            prev_ctx=" ".join(prev_state.last_texts) or None, final=final,
+            line_offset=len(prev_state.lines), timer=timer,
+            commit_before=None if final else end,
+            skip_first=prev_state.consumed, seed_chain=prev_state.last_chain,
+            prev_line_pos=prev_pos, art_used_ms=art_used)
+    finally:
+        budgets.llm_calls += pool_llm - cap_llm
+        budgets.speaker_calls += pool_speaker - cap_speaker
+    if prepared.lines:
+        prepared.last_line_pos = (prepared.lines[-1].image_index, prepared.lines[-1].bbox)
+    else:
+        prepared.last_line_pos = prev_pos
+    if not prepared.last_texts:  # empty section: keep the neighbour context
+        prepared.last_texts = list(prev_state.last_texts)
+    prepared.art_used_total = art_used + sum(line.art_pause_ms for line in prepared.lines)
+    return prepared
+
+
+def _net_tail_budgets(head_state: PreparedChapter, budgets_tail: ChapterBudgets) -> None:
+    """Subtract what the head used from the tail budgets. Raises HTTPException when the
+    chapter text (head + tail) exceeds the TTS character cap. Call once, before the first tail section."""
     if budgets_tail.chars_left is not None:
         budgets_tail.chars_left -= head_state.chars_used
         if budgets_tail.chars_left < 0:
@@ -1249,11 +1420,51 @@ async def _prepare_tail(
                 detail=f"Chapter text exceeds {settings.TTS_MAX_CHARS_PER_CHAPTER} characters"
             )
     budgets_tail.impacts_left = max(0, budgets_tail.impacts_left - head_state.impacts_used)
-    return await _prepare_range(
-        ocr, k, len(ocr.image_bytes_list), budgets_tail,
-        prev_ctx=" ".join(head_state.last_texts) or None, final=True,
-        line_offset=len(head_state.lines), timer=timer,
-        skip_first=head_state.consumed, seed_chain=head_state.last_chain)
+
+
+async def _prepare_tail(
+    ocr: OcrData, k: int, head_state: PreparedChapter, budgets_tail: ChapterBudgets, timer: StageTimer,
+) -> PreparedChapter:
+    """Prepare images [k, n) after the head as one section (see _net_tail_budgets)."""
+    _net_tail_budgets(head_state, budgets_tail)
+    return await _prepare_section(
+        ocr, k, len(ocr.image_bytes_list), head_state, budgets_tail, True, timer)
+
+
+def _section_factories(
+    ocr: OcrData, k: int, head_state: PreparedChapter, budgets_tail: ChapterBudgets, timer: StageTimer,
+) -> list:
+    """Factories (prev part -> PreparedChapter) for the tail images [k, n), in sections of
+    STREAM_SECTION_IMAGES images (0 = one section). Each OCRs its images plus one lookahead
+    image. The first nets the head's usage out of budgets_tail."""
+    n = len(ocr.image_bytes_list)
+    size = int(settings.STREAM_SECTION_IMAGES)
+    size = (n - k) if size <= 0 else size
+    bounds = [(s0, min(s0 + size, n)) for s0 in range(k, n, size)]
+    total = len(bounds)
+    ocr_done = [k + 1]  # images [0, k] are already OCR'd
+
+    def make(i: int, start: int, end: int):
+        async def factory(prev: PreparedChapter) -> PreparedChapter:
+            final = i == total - 1
+            t0 = time.perf_counter()
+            await _ocr_range(ocr, ocr_done[0], min(end + 1, n) if not final else n, timer,
+                             lap="tail_ocr" if total == 1 else f"section_{i}_ocr")
+            ocr_done[0] = max(ocr_done[0], end + 1)
+            if total == 1:  # whole tail in one section
+                result = await _prepare_tail(ocr, start, prev, budgets_tail, timer)
+            else:
+                if i == 0:
+                    _net_tail_budgets(head_state, budgets_tail)
+                result = await _prepare_section(
+                    ocr, start, end, prev, budgets_tail, final, timer, sections_left=total - i)
+            timer.lap(f"section_{i}_prep")
+            logger.info(f"Section {i + 1}/{total}: images {start}-{end - 1} prepared in "
+                        f"{time.perf_counter() - t0:.2f}s")
+            return result
+        return factory
+
+    return [make(i, a, b) for i, (a, b) in enumerate(bounds)]
 
 
 async def _tts_lines(prepared: PreparedChapter, start: int, end: int, limiter: asyncio.Semaphore) -> List[TTSResult]:
@@ -1275,11 +1486,20 @@ async def _tts_lines(prepared: PreparedChapter, start: int, end: int, limiter: a
 
 def _apply_line_pauses(prepared: PreparedChapter, tts_results: List[TTSResult]) -> List[TTSResult]:
     """Give each speech clip its line's pause tier (no-op when pause tiers are off)."""
-    if not prepared.use_pauses:
+    if not prepared.use_pauses and not any(ln.art_pause_ms for ln in prepared.lines):
         return tts_results
     line_pauses = [ln.pause for ln in prepared.lines]
+    art = [ln.art_pause_ms for ln in prepared.lines]
+
+    def pause_for(i: int) -> Optional[int]:
+        own = line_pauses[i] if prepared.use_pauses else None
+        if not art[i]:
+            return own
+        # Art silence replaces the line's normal pause when longer; never added to it
+        return max(settings.AUDIO_PAUSE_DURATION_MS if own is None else own, art[i])
+
     return [
-        replace(r, pause_before_ms=line_pauses[r.reading_order - 1])
+        replace(r, pause_before_ms=pause_for(r.reading_order - 1))
         if not r.optional and 1 <= r.reading_order <= len(line_pauses) else r
         for r in tts_results
     ]
@@ -1525,16 +1745,19 @@ def _bbox_dict(box) -> Optional[dict]:
 
 
 async def _stream_events(
-    request: Request, prepared: PreparedChapter,
-    tail_factory: Optional[Callable[[], Awaitable[PreparedChapter]]] = None,
+    request: Optional[Request], prepared: PreparedChapter,
+    tail_factory=None,
     tail_timer: Optional[StageTimer] = None,
+    check_disconnect: bool = True,
 ):
     """Yield NDJSON events: one per audio chunk, then done (or error).
 
     TTS for every line of a part starts at once on a shared limiter; chunks are
-    awaited in order. With tail_factory (head/tail split; the tail task starts when iteration begins) the head's chunks go out
-    first, then the tail is awaited, planned and emitted with chunk and line
-    numbering continuing. Sound effects and ambience are not mixed in stream mode.
+    awaited in order. tail_factory is one zero-argument factory (the whole tail) or a list of
+    section factories, each called with the previous part and returning the next PreparedChapter.
+    Prep of the first section starts when iteration begins; prep of section i+1 starts as section
+    i's TTS begins (lookahead of exactly one). Chunk and line numbering continue across parts;
+    the chunk ramp restarts per part. Sound effects and ambience are not mixed in stream mode.
     """
     chapter_id = prepared.chapter_id
     limiter = asyncio.Semaphore(max(1, int(settings.ELEVENLABS_MAX_PARALLEL_REQUESTS)))
@@ -1546,16 +1769,27 @@ async def _stream_events(
     offset = 0  # lines in earlier parts
     first_chunk_ms: Optional[int] = None
     tail_task: Optional["asyncio.Task"] = None
+    if tail_factory is None:
+        factories: list = []
+    elif isinstance(tail_factory, (list, tuple)):
+        factories = list(tail_factory)
+    else:
+        single = tail_factory
+
+        async def _single(_prev: PreparedChapter) -> PreparedChapter:
+            return await single()
+        factories = [_single]
     try:
-        if tail_factory is not None:
-            tail_task = asyncio.create_task(tail_factory())
-        for stage in range(2 if tail_task is not None else 1):
+        for stage in range(len(factories) + 1):
             if stage == 0:
                 part = prepared
             else:
                 part = await tail_task
+                tail_task = None
                 if tail_timer is not None:
                     prepared.timer.stages["tail_prep"] = tail_timer.total
+            if stage < len(factories):
+                tail_task = asyncio.create_task(factories[stage](part))
             lines = part.lines
             bubble_count += part.bubble_count
             plan = plan_chunks(lines, settings.STREAM_FIRST_CHUNK_LINES, settings.STREAM_MAX_CHUNK_LINES)
@@ -1564,7 +1798,7 @@ async def _stream_events(
             if part.sfx_cues:
                 logger.info("Stream mode: sound effects are not mixed in")
             for chunk, task in zip(plan, part_tasks):
-                if await request.is_disconnected():
+                if check_disconnect and request is not None and await request.is_disconnected():
                     logger.info(f"Client disconnected from chapter {chapter_id} stream; stopping")
                     return
                 try:
@@ -1608,6 +1842,7 @@ async def _stream_events(
                         "line_index": r.reading_order + offset, "image_index": ln.image_index,
                         "bbox": _bbox_dict(ln.bbox), "kind": ln.kind,
                         "start_ms": span[0], "end_ms": span[1],
+                        "art_pause_ms": ln.art_pause_ms,
                     })
                 yield _ndjson({
                     "type": "chunk", "index": emitted,
@@ -1642,6 +1877,197 @@ async def _stream_events(
             tail_task.cancel()
 
 
+# Chapter cache (stream endpoint only) ------------------------------------------------
+
+CLAIM_STALE_SECONDS = 30.0  # owner presumed dead after this long without a heartbeat
+FOLLOW_POLL_SECONDS = 0.2
+FOLLOW_MAX_SECONDS = 900.0  # hard cap on how long one follower tails a build
+_cache: Optional[ChapterCache] = None
+_cache_dir: Optional[str] = None
+
+
+def _chapter_cache() -> ChapterCache:
+    global _cache, _cache_dir
+    if _cache is None or _cache_dir != settings.CACHE_DIR:
+        if _cache is not None:
+            _cache.close()
+        # OCR cache takes CACHE_MAX_BYTES // 4; chapters get the rest so the total stays within the cap
+        chapter_bytes = settings.CACHE_MAX_BYTES - settings.CACHE_MAX_BYTES // 4
+        _cache = ChapterCache(settings.CACHE_DIR, chapter_bytes, settings.CACHE_TTL_DAYS)
+        _cache_dir = settings.CACHE_DIR
+    return _cache
+
+
+def _compute_cache_key(image_bytes_list: List[bytes]) -> str:
+    return cache_key(image_digests(image_bytes_list), pipeline_fingerprint())
+
+
+async def _await_polling(request: Optional[Request], task: "asyncio.Future") -> bool:
+    """Wait for task, polling for client disconnect. False (task cancelled) if the client left.
+    With request None (detached build) there is no client: just wait."""
+    if request is None:
+        await asyncio.wait({task})
+        return True
+    while True:
+        done, _ = await asyncio.wait({task}, timeout=0.25)
+        if done:
+            return True
+        if await request.is_disconnected():
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+            return False
+
+
+def _replay_response(chapter_id: str, events: List[dict]) -> StreamingResponse:
+    events = list(events)
+    events[-1] = {**events[-1], "cached": True}
+
+    async def _replay():
+        for ev in events:
+            yield _ndjson(ev)
+
+    return StreamingResponse(
+        _replay(), media_type="application/x-ndjson", headers={"X-Chapter-ID": chapter_id},
+    )
+
+
+_NO_BYTES = b""
+FOLLOW_MAX_CONCURRENT = 200  # per worker
+_followers = 0
+
+
+async def _follow(cache: ChapterCache, key: str, request: Optional[Request]):
+    """Tail a live build's .partial file as NDJSON until its done/error line.
+
+    Only this follower stops on client disconnect; the build keeps running."""
+    deadline = time.monotonic() + FOLLOW_MAX_SECONDS
+    err = _ndjson({"type": "error", "message": "Processing failed"})
+    path = cache.partial_path(key)
+    fh = None
+    global _followers
+    _followers += 1
+    seen_owner: Optional[str] = None
+
+    def _gone(info) -> bool:
+        nonlocal seen_owner
+        if info is None or info[1] > PARTIAL_STALE_SECONDS:
+            return True
+        if seen_owner is None:
+            seen_owner = info[0]
+        return info[0] != seen_owner  # taken over: this build is dead
+
+    try:
+        while fh is None and path is not None:
+            try:
+                fh = open(path, "rb")
+            except FileNotFoundError:
+                events = await asyncio.to_thread(cache.get, key)
+                if events is not None:  # promoted before we opened it
+                    for ev in events:
+                        yield _ndjson(ev)
+                    return
+                state = await asyncio.to_thread(cache.claim_info, key)
+                if _gone(state) or time.monotonic() >= deadline:
+                    yield err
+                    return
+                if request is not None and await request.is_disconnected():
+                    return
+                await asyncio.sleep(FOLLOW_POLL_SECONDS)
+        if fh is None:
+            yield err
+            return
+        buf = _NO_BYTES
+        dead = False
+        while True:
+            data = fh.read()
+            if data:
+                buf += data
+                while True:
+                    nl = buf.find(b"\n")
+                    if nl < 0:
+                        break
+                    line, buf = buf[: nl + 1], buf[nl + 1:]
+                    yield line
+                    if line.startswith(b'{"type":"done"') or line.startswith(b'{"type":"error"'):
+                        return
+                continue
+            if dead or time.monotonic() >= deadline:
+                yield err
+                return
+            if request is not None and await request.is_disconnected():
+                return
+            state = await asyncio.to_thread(cache.claim_info, key)
+            if _gone(state):
+                dead = True  # one more read to drain what the build wrote before it ended
+                continue
+            await asyncio.sleep(FOLLOW_POLL_SECONDS)
+    finally:
+        _followers -= 1
+        if fh is not None:
+            fh.close()
+
+
+def _follow_response(chapter_id: str, cache: ChapterCache, key: str, request: Optional[Request]) -> StreamingResponse:
+    if _followers >= FOLLOW_MAX_CONCURRENT:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Server busy; retry shortly",
+            headers={"Retry-After": "5"},
+        )
+    return StreamingResponse(
+        _follow(cache, key, request), media_type="application/x-ndjson",
+        headers={"X-Chapter-ID": chapter_id},
+    )
+
+
+_HASH_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+
+
+class LookupRequest(BaseModel):
+    chapter_id: str = Field(..., pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    image_hashes: List[str] = Field(..., min_length=1)
+
+    @field_validator("image_hashes")
+    @classmethod
+    def _check_hashes(cls, v: List[str]) -> List[str]:
+        if not all(_HASH_PATTERN.match(h) for h in v):
+            raise ValueError("image_hashes must be lowercase 64-char sha256 hex")
+        return v
+
+
+@router.post(
+    "/chapter/lookup",
+    responses={
+        200: {"description": "Cached NDJSON stream", "content": {"application/x-ndjson": {}}},
+        
+        404: {"description": "Not cached, or streaming/cache disabled"},
+        422: {"description": "Invalid request"},
+    },
+    summary="Replay a cached chapter by image hashes (no upload, no provider calls)",
+    dependencies=[Depends(enforce_request_limits)]
+)
+async def lookup_chapter_cache(body: LookupRequest, request: Request) -> Response:
+    if settings.STREAM_ENABLED is not True or settings.CACHE_ENABLED is not True:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    if len(body.image_hashes) > settings.MAX_IMAGES_PER_REQUEST:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Too many images. Maximum is {settings.MAX_IMAGES_PER_REQUEST} per request.",
+        )
+    key = cache_key(body.image_hashes, pipeline_fingerprint())
+    cache = _chapter_cache()
+    events = await asyncio.to_thread(cache.get, key)
+    if events is None:
+        state = await asyncio.to_thread(cache.claim_state, key)
+        if state is not None and state[1] <= CLAIM_STALE_SECONDS:
+            return _follow_response(body.chapter_id, cache, key, request)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not cached")
+    logger.info("Chapter cache lookup hit for chapter %s (key %s)", body.chapter_id, key[:8])
+    return _replay_response(body.chapter_id, events)
+
+
 @router.post(
     "/chapter/stream",
     responses={
@@ -1659,17 +2085,20 @@ async def process_chapter_stream(
     chapter_id: str = Form(..., description="Unique chapter identifier"),
     images: List[UploadFile] = File(..., description="Ordered chapter images"),
     voice_id: Optional[str] = Form(None, description="Custom voice ID (optional)")
-) -> StreamingResponse:
+) -> Response:
     """Like /chapter, but returns NDJSON events with base64 MP3 chunks as they finish."""
     if settings.STREAM_ENABLED is not True:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
     timer = _validate_chapter_request(chapter_id, images)
-    tail_factory = None
-    tail_timer = None
-    try:
+    cache = _chapter_cache() if settings.CACHE_ENABLED is True else None
+    pre: dict = {}  # image bytes already read for the cache lookup
+
+    async def _prep():
+        tail_factory = None
+        tail_timer = None
         k = int(settings.STREAM_HEAD_IMAGES)
         if 0 < k < len(images):
-            ocr = await _read_images(chapter_id, images, timer)
+            ocr = pre.get("ocr") or await _read_images(chapter_id, images, timer)
             await _ocr_range(ocr, 0, min(k + 1, len(images)), timer)
             use_llm = llm_available()
             use_speakers = use_llm and settings.CHARACTER_VOICES_ENABLED is True
@@ -1678,14 +2107,84 @@ async def process_chapter_stream(
             prepared = await _prepare_head(ocr, k, budgets_head, timer)
             timer.lap("head_prep")
             tail_timer = StageTimer()
-
-            async def tail_factory() -> PreparedChapter:
-                # Rest of the chapter is OCR'd while chunk 0 plays
-                await _ocr_range(ocr, k + 1, len(ocr.image_bytes_list), tail_timer, lap="tail_ocr")
-                return await _prepare_tail(ocr, k, prepared, budgets_tail, tail_timer)
+            tail_factory = _section_factories(ocr, k, prepared, budgets_tail, tail_timer)
+        elif pre.get("ocr") is not None:
+            ocr = pre["ocr"]
+            await _ocr_range(ocr, 0, len(ocr.image_bytes_list), timer)
+            prepared = await _prepare_from_ocr(ocr, timer)
         else:
             prepared = await _prepare_chapter(chapter_id, images, timer)
+        return prepared, tail_factory, tail_timer
+
+    if cache is None:
+        return await _direct_stream(request, chapter_id, _prep)
+
+    owner = uuid.uuid4().hex
+    key: Optional[str] = None
+    try:
+        read_task = asyncio.ensure_future(_read_images(chapter_id, images, timer))
+        try:
+            if not await _await_polling(request, read_task):
+                logger.info("client disconnected during prep")
+                return Response(status_code=499)
+        except asyncio.CancelledError:
+            read_task.cancel()
+            raise
+        pre["ocr"] = read_task.result()
+        key = await asyncio.to_thread(_compute_cache_key, pre["ocr"].image_bytes_list)
+
+        events = await asyncio.to_thread(cache.get, key)
+        if events is not None:
+            logger.info("Chapter cache hit for chapter %s", chapter_id)
+            return _replay_response(chapter_id, events)
+        state = await asyncio.to_thread(cache.claim_state, key)
+        if state is not None and state[1] <= CLAIM_STALE_SECONDS:
+            return _follow_response(chapter_id, cache, key, request)
+        claimed = await asyncio.to_thread(cache.try_claim, key, owner)
+        if not claimed and state is not None:
+            claimed = await asyncio.to_thread(cache.take_over_stale, key, owner, CLAIM_STALE_SECONDS)
+            if claimed:
+                logger.warning("Took over stale chapter claim")
+        if not claimed:
+            return _follow_response(chapter_id, cache, key, request)
+        events = await asyncio.to_thread(cache.get, key)
+        if events is not None:  # the previous owner finished between our get and claim
+            await asyncio.to_thread(cache.release_claim, key, owner)
+            return _replay_response(chapter_id, events)
+
+        async def make_events():
+            # Runs in the detached build: only pre["ocr"] bytes, never the UploadFiles (request may be gone)
+            try:
+                prepared, tail_factory, tail_timer = await _prep()
+            except HTTPException as e:
+                logger.error("Chapter build prep rejected (%s)", e.status_code)
+                if 400 <= e.status_code < 500:
+                    return _single_error(str(e.detail), retryable=False)
+                return _single_error("Processing failed")
+            except Exception as e:
+                logger.error("Chapter build prep failed: %s", type(e).__name__)
+                logger.debug("Prep failure details", exc_info=True)
+                return _single_error("Processing failed")
+            return _stream_events(None, prepared, tail_factory, tail_timer, check_disconnect=False)
+
+        try:
+            start_build(cache, key, owner, make_events, client=getattr(getattr(request, "state", None), "client_id", None))
+        except ClientBusy:
+            await asyncio.to_thread(cache.release_claim, key, owner)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Too many concurrent builds; retry shortly",
+                headers={"Retry-After": "5"},
+            )
+        except BuildBusy:
+            await asyncio.to_thread(cache.release_claim, key, owner)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Server busy; retry shortly",
+                headers={"Retry-After": "5"},
+            )
+        return _follow_response(chapter_id, cache, key, request)
     except HTTPException:
+        raise
+    except asyncio.CancelledError:
         raise
     except Exception as e:
         logger.error(f"Unexpected error preparing chapter {chapter_id}: {e}", exc_info=True)
@@ -1693,8 +2192,38 @@ async def process_chapter_stream(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Unexpected error: {str(e)}" if settings.DEBUG else "Processing failed"
         )
-    return StreamingResponse(
-        _stream_events(request, prepared, tail_factory, tail_timer),
-        media_type="application/x-ndjson",
-        headers={"X-Chapter-ID": chapter_id},
-    )
+
+
+async def _single_error(message: str, retryable: Optional[bool] = None):
+    ev = {"type": "error", "message": message}
+    if retryable is not None:
+        ev["retryable"] = retryable
+    yield _ndjson(ev)
+
+
+async def _direct_stream(request: Request, chapter_id: str, prep) -> Response:
+    """Cache disabled: stream straight to this client; a disconnect cancels the work."""
+    prep_task = None
+    try:
+        prep_task = asyncio.ensure_future(prep())
+        if not await _await_polling(request, prep_task):
+            logger.info("client disconnected during prep")
+            return Response(status_code=499)
+        prepared, tail_factory, tail_timer = prep_task.result()
+        return StreamingResponse(
+            _stream_events(request, prepared, tail_factory, tail_timer),
+            media_type="application/x-ndjson",
+            headers={"X-Chapter-ID": chapter_id},
+        )
+    except HTTPException:
+        raise
+    except asyncio.CancelledError:
+        if prep_task is not None:
+            prep_task.cancel()
+        raise
+    except Exception as e:
+        logger.error(f"Unexpected error preparing chapter {chapter_id}: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Unexpected error: {str(e)}" if settings.DEBUG else "Processing failed"
+        )

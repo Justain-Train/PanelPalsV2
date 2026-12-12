@@ -1,4 +1,4 @@
-.PHONY: help build up down logs restart shell test clean prod-build prod-up
+.PHONY: help build up down logs restart shell test clean prod-build prod-up prod-down
 
 help:
 	@echo "PanelPals V2 - Docker Commands"
@@ -16,43 +16,42 @@ help:
 	@echo "Production:"
 	@echo "  make prod-build  - Build production image"
 	@echo "  make prod-up     - Run production container"
+	@echo "  make prod-down   - Stop production container"
 	@echo ""
 
 build:
-	docker-compose build
+	docker compose build
 
 up:
-	docker-compose up -d
+	docker compose up -d
 	@echo "Backend running at http://localhost:8000"
 	@echo "View logs with: make logs"
 
 down:
-	docker-compose down
+	docker compose down
 
 logs:
-	docker-compose logs -f backend
+	docker compose logs -f backend
 
 restart:
-	docker-compose restart backend
+	docker compose restart backend
 
 shell:
-	docker-compose exec backend bash
+	docker compose exec backend bash
 
 test:
-	docker-compose exec backend pytest tests/ -v
+	docker compose exec backend pytest backend/tests --no-cov -q
 
 clean:
-	docker-compose down -v
+	docker compose down -v
 	docker system prune -f
 
 prod-build:
-	docker build -f Dockerfile.production -t panelpals-backend:latest .
+	docker compose -f docker-compose.prod.yml build
 
 prod-up:
-	docker run -d \
-		--name panelpals-backend-prod \
-		-p 8000:8000 \
-		--env-file .env \
-		--restart unless-stopped \
-		panelpals-backend:latest
+	docker compose -f docker-compose.prod.yml up -d
 	@echo "Production backend running at http://localhost:8000"
+
+prod-down:
+	docker compose -f docker-compose.prod.yml down

@@ -324,6 +324,35 @@ def test_detect_text_with_retry_logic():
 
 @pytest.mark.unit
 @pytest.mark.google_vision
+def test_detect_text_retries_resource_exhausted(monkeypatch):
+    """Quota/429 errors are retried; non-retryable errors are not."""
+    import time
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
+    service = GoogleVisionOCRService()
+    service.client = MagicMock()
+    ok = Mock()
+    ok.error.message = ""
+    ok.text_annotations = [Mock()]
+    service.client.text_detection.side_effect = [exceptions.ResourceExhausted("quota"), ok]
+    assert service.detect_text(b"fake_image") == []
+    assert service.client.text_detection.call_count == 2
+
+
+@pytest.mark.unit
+@pytest.mark.google_vision
+def test_detect_text_invalid_argument_not_retried(monkeypatch):
+    import time
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
+    service = GoogleVisionOCRService()
+    service.client = MagicMock()
+    service.client.text_detection.side_effect = exceptions.InvalidArgument("bad")
+    with pytest.raises(Exception):
+        service.detect_text(b"fake_image")
+    assert service.client.text_detection.call_count == 1
+
+
+@pytest.mark.unit
+@pytest.mark.google_vision
 def test_detect_text_batch_success(sample_vision_response):
     """
     Test batch processing of multiple images.

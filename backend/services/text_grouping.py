@@ -16,6 +16,9 @@ from backend.services.vision import OCRResult, BoundingBox
 
 logger = logging.getLogger(__name__)
 
+# Letter-size guard: big SFX lettering vs speech text are never one bubble
+SFX_HEIGHT_RATIO = 2.5
+
 
 @dataclass
 class TextBubble:
@@ -60,7 +63,9 @@ class TextBubbleGrouper:
         """
         self.max_vertical_gap = max_vertical_gap or settings.BUBBLE_MAX_VERTICAL_GAP
         self.max_center_shift = max_center_shift or settings.BUBBLE_MAX_CENTER_SHIFT
-        
+        # Set per clustering call; None disables the SFX-size guard
+        self._ref_text_height = None
+
         logger.info(
             f"TextBubbleGrouper initialized: "
             f"max_vertical_gap={self.max_vertical_gap}, "
@@ -105,6 +110,21 @@ class TextBubbleGrouper:
         else:
             vertical_gap = bbox2.top - bbox1.bottom
         
+        # Big sound-effect lettering must not merge into nearby speech
+        ref_h = self._ref_text_height
+        if ref_h:
+            min_h = min(bbox1.height, bbox2.height)
+            if (
+                min_h > 0
+                and max_height / min_h >= SFX_HEIGHT_RATIO
+                and max_height >= SFX_HEIGHT_RATIO * ref_h
+            ):
+                logger.debug(
+                    f"Prevented SFX-size merge: '{word1.text}' ({bbox1.height:.0f}px) vs "
+                    f"'{word2.text}' ({bbox2.height:.0f}px), ref={ref_h:.0f}px"
+                )
+                return False
+
         # Large horizontal gap indicates separate bubbles
         avg_width = (bbox1.width + bbox2.width) / 2
         large_horizontal_gap_threshold = max(100, avg_width * 2.5)
@@ -175,12 +195,24 @@ class TextBubbleGrouper:
         
         # Build adjacency graph - words that are close to each other
         graph: Dict[int, Set[int]] = {i: set() for i in range(n)}
-        
-        for i in range(n):
-            for j in range(i + 1, n):
-                if self._words_are_close(ocr_results[i], ocr_results[j]):
-                    graph[i].add(j)
-                    graph[j].add(i)
+
+        letter_heights = [
+            r.bounding_box.height for r in ocr_results
+            if any(c.isalpha() for c in r.text)
+        ]
+        letter_heights.sort()
+        # Lower quartile: robust when several big SFX words skew the median
+        self._ref_text_height = (
+            letter_heights[(len(letter_heights) - 1) // 4] if letter_heights else None
+        )
+        try:
+            for i in range(n):
+                for j in range(i + 1, n):
+                    if self._words_are_close(ocr_results[i], ocr_results[j]):
+                        graph[i].add(j)
+                        graph[j].add(i)
+        finally:
+            self._ref_text_height = None
         
         # Find connected components using DFS
         visited = set()

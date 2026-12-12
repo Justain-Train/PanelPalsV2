@@ -169,7 +169,8 @@ class GoogleVisionOCRService:
         predicate=retry.if_exception_type(
             exceptions.ServiceUnavailable,
             exceptions.DeadlineExceeded,
-            exceptions.InternalServerError
+            exceptions.InternalServerError,
+            exceptions.ResourceExhausted,
         ),
         initial=1.0,
         maximum=10.0,

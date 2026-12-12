@@ -71,4 +71,6 @@ def _client_id(request: Request, api_key: str) -> str:
 
 def enforce_request_limits(request: Request, api_key: str = Depends(require_api_key)) -> None:
     """Route dependency: authenticate, then rate limit."""
-    rate_limiter.check(_client_id(request, api_key), settings.RATE_LIMIT_PER_MINUTE)
+    client_id = _client_id(request, api_key)
+    request.state.client_id = client_id
+    rate_limiter.check(client_id, settings.RATE_LIMIT_PER_MINUTE)

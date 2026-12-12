@@ -33,10 +33,10 @@ def bubble(text, left=100, top=100, width=200, height=60, panel_id=0, tags=None)
 @pytest.mark.parametrize("word, tag", [
     ("HAHAHA", "[laughs]"), ("AHAHA", "[laughs]"), ("BWAHAHA", "[laughs]"), ("HAHAHA!!", "[laughs]"),
     ("HEH", "[chuckles]"), ("HEHEHE", "[chuckles]"), ("GIGGLE", "[chuckles]"), ("snicker", "[chuckles]"),
-    ("SOB", "[crying]"), ("SNIFFLE", "[sniffles]"), ("HIC", "[crying]"),
+    ("SOB", "[crying]"), ("SNIFFLE", "[crying]"), ("HIC", "[crying]"),
     ("SIGH", "[sighs]"), ("HAA", "[sighs]"), ("HAAA...", "[sighs]"),
     ("GASP", "[gasps]"), ("WHISPER", "[whispers]"), ("MUTTER", "[whispers]"),
-    ("SHOUT", "[shouting]"), ("GROAN", "[groans]"), ("TREMBLE", "[shivering]"),
+    ("SHOUT", "[shouting]"), ("GROAN", "[exhales]"),
     ("GULP", "[gulps]"), ("SMIRK", "[mischievously]"),
 ])
 def test_cue_tag_maps_sound_words(word, tag):
@@ -78,7 +78,7 @@ def test_bubble_of_only_cues_becomes_empty():
 @pytest.mark.unit
 def test_inline_tags_capped_and_deduped():
     _, tags = extract_inline_cues("SOB SNIFFLE GASP WHY ME SIGH")
-    assert tags == ["[crying]", "[sniffles]"]
+    assert tags == ["[crying]", "[gasps]"]
 
 
 # bubble_cue_tags
@@ -197,8 +197,8 @@ def test_classification_preprocessing_unchanged():
     assert TextPreprocessor().preprocess_for_classification("UGH ... I'M SO TIRED ...") == "ugh i'm so tired"
 
 
-def test_sniffle_is_its_own_sound_tag():
+def test_sniffle_is_crying_sound_tag():
     from backend.services.audio_tags import SOUND_TAGS, apply_tags
-    assert bubble_cue_tags("SNIFF SNIFF") == ["[sniffles]"]
-    assert "[sniffles]" in SOUND_TAGS
-    assert apply_tags("", ["[sniffles]"]) == "[sniffles] ..."
+    assert bubble_cue_tags("SNIFF SNIFF") == ["[crying]"]
+    assert "[sniffles]" not in SOUND_TAGS
+    assert apply_tags("", ["[crying]"]) == "[crying] ..."

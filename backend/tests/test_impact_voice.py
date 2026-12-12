@@ -169,3 +169,105 @@ def test_preprocess_sentence_cases_word():
     with patch.object(proc.settings, "TTS_SENTENCE_CASE", True, create=True):
         assert proc.preprocess_text("BAM!") == "Bam!"
         assert audio_tags.apply_tags(proc.preprocess_text("PEWW!"), ["[shouting]"]) == "[shouting] Peww!"
+
+
+class TestScenePhrase:
+    @pytest.mark.parametrize("ocr, llm, want", [
+        ("STEP STEP STEP", "STEP STEP STEP", "STEP... STEP... STEP..."),
+        ("step, step", "STEP STEP", "STEP... STEP..."),
+        ("TAP TAP TAP TAP", "TAP TAP TAP TAP", "TAP... TAP... TAP..."),  # max 3 words
+        ("KNOCK", "KNOCK", "KNOCK..."),
+        ("STEP", "STOMP", None),           # invented word
+        ("STEP2 STEP2", "STEP", None),     # not a letters-only OCR token
+        ("", "STEP", None),
+        ("STEP", "", None),
+        (None, "STEP", None),
+    ])
+    def test_cases(self, ocr, llm, want):
+        assert audio_tags.scene_phrase(ocr, llm) == want
+
+
+def _scene(text="STEP STEP STEP", scene=True, impact=False, intensity="soft"):
+    return Part(text=text, kind="sfx", sound_prompt="footsteps", intensity=intensity,
+                voice_impact=impact, scene_sound=scene)
+
+
+class TestSceneSoundRouting:
+    def test_scene_sound_must_be_true(self):
+        assert Part(text="STEP", kind="sfx", sound_prompt=None, intensity=None,
+                    scene_sound="yes").scene_sound is False
+
+    @pytest.mark.asyncio
+    async def test_recorded_calm_without_tag(self, llm_env):
+        llm_env.settings.IMPACT_VOICE_MAX_PER_CHAPTER = 15
+        a = _b("STEP STEP STEP", 0)
+        p = _panel([a], [], [0.1])
+        llm_env.sort.return_value = {"0:0": [_scene()]}
+        await proc._apply_llm_routing([p])
+        assert p["llm_impact"] == [(a, "STEP... STEP... STEP...", None)]
+
+    @pytest.mark.asyncio
+    async def test_impact_wins_over_scene(self, llm_env):
+        llm_env.settings.IMPACT_VOICE_MAX_PER_CHAPTER = 15
+        a = _b("BAM", 0)
+        p = _panel([a], [], [0.1])
+        llm_env.sort.return_value = {"0:0": [_scene("BAM", scene=True, impact=True, intensity="loud")]}
+        await proc._apply_llm_routing([p])
+        assert p["llm_impact"] == [(a, "BAM!", "[shouting]")]
+
+    @pytest.mark.asyncio
+    async def test_not_flagged_stays_silent(self, llm_env):
+        llm_env.settings.IMPACT_VOICE_MAX_PER_CHAPTER = 15
+        a = _b("STEP STEP", 0)
+        p = _panel([a], [], [0.1])
+        llm_env.sort.return_value = {"0:0": [_scene(scene=False)]}
+        await proc._apply_llm_routing([p])
+        assert "llm_impact" not in p
+
+    @pytest.mark.asyncio
+    async def test_cap_zero_is_off(self, llm_env):
+        llm_env.settings.IMPACT_VOICE_MAX_PER_CHAPTER = 0
+        a = _b("STEP STEP STEP", 0)
+        p = _panel([a], [], [0.1])
+        llm_env.sort.return_value = {"0:0": [_scene()]}
+        await proc._apply_llm_routing([p])
+        assert "llm_impact" not in p
+
+
+def test_scene_line_spoken_calmly_without_tag(router_env):
+    s = router_env.settings
+    s.TTS_AUDIO_TAGS, s.SFX_ENABLED, s.AMBIENCE_ENABLED = True, False, False
+    s.IMPACT_VOICE_MAX_PER_CHAPTER, s.TTS_SENTENCE_CASE = 15, True
+    s.LLM_MAX_CALLS_PER_REQUEST, s.LLM_MAX_ITEMS_PER_CALL = 3, 10
+
+    async def fake_route(panels, *args, **kwargs):
+        for p in panels:
+            if p:
+                p["llm_impact"] = [(b, "BANG... BANG...", None) for b in p["background"]][:1]
+        return set()
+
+    with patch.object(proc, "llm_available", return_value=True), \
+            patch.object(proc, "_apply_llm_routing", side_effect=fake_route), \
+            patch.object(proc, "get_text_box_classifier", new=_classifier_factory):
+        resp = _post()
+    assert resp.status_code == 200
+    assert [r.text for r in router_env.captured["results"]] == ["Hello there", "Bang... bang...", "Good bye"]
+
+
+class TestImpactIntensity:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("intensity, want", [
+        ("loud", ("SLAM!", "[loudly]")),
+        (None, ("SLAM!", "[loudly]")),   # unknown keeps the old behaviour
+        ("normal", ("SLAM!", None)),
+        ("soft", ("SLAM.", None)),
+    ])
+    async def test_tag_follows_scene_intensity(self, llm_env, intensity, want):
+        llm_env.settings.IMPACT_VOICE_MAX_PER_CHAPTER = 15
+        a = _b("SLAM", 0)
+        p = _panel([a], [], [0.1])
+        part = Part(text="SLAM", kind="sfx", sound_prompt="door", intensity=intensity,
+                    voice_impact=True, impact_tag="[loudly]")
+        llm_env.sort.return_value = {"0:0": [part]}
+        await proc._apply_llm_routing([p])
+        assert p["llm_impact"] == [(a, *want)]
