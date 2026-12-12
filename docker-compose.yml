@@ -1,7 +1,6 @@
-version: '3.8'
-
 services:
   backend:
+    image: panelpals-backend:dev
     build:
       context: .
       dockerfile: Dockerfile
@@ -13,11 +12,15 @@ services:
       - ./backend:/app/backend
       # Mount .env file
       - ./.env:/app/.env:ro
-      # Mount Google Cloud credentials if using file-based auth
-      - ~/.config/gcloud:/root/.config/gcloud:ro
+      # Persistent runtime data (chapter/OCR cache, SFX/ambience)
+      - ./cache:/app/cache
+      - ./.cache:/app/.cache
+      # Google credentials (host path from GOOGLE_APPLICATION_CREDENTIALS in .env)
+      - ${GOOGLE_APPLICATION_CREDENTIALS:-~/.config/gcloud/application_default_credentials.json}:/app/secrets/google-credentials.json:ro
     environment:
       - PYTHONUNBUFFERED=1
-      - GOOGLE_APPLICATION_CREDENTIALS=/root/.config/gcloud/application_default_credentials.json
+      - GOOGLE_APPLICATION_CREDENTIALS=/app/secrets/google-credentials.json
+    command: ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload", "--reload-dir", "backend"]
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
@@ -25,11 +28,3 @@ services:
       timeout: 10s
       retries: 3
       start_period: 10s
-
-  # Optional: Redis for caching (if needed in future)
-  # redis:
-  #   image: redis:7-alpine
-  #   container_name: panelpals-redis
-  #   ports:
-  #     - "6379:6379"
-  #   restart: unless-stopped

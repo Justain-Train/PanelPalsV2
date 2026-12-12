@@ -43,5 +43,11 @@ Thumbs.db
 node_modules/
 package-lock.json
 
+# Runtime data and credentials
+cache/
+.cache/
+*.sqlite*
+*credentials*.json
+
 # Docker
 .dockerignore

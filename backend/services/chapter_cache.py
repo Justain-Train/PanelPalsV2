@@ -22,7 +22,7 @@ from backend.config import settings
 logger = logging.getLogger(__name__)
 
 # Bump when pipeline logic changes in a way that alters output but isn't covered below
-PIPELINE_VERSION = 1
+PIPELINE_VERSION = 2  # 2: SFX letter-size guard in bubble grouping
 
 MAX_ENTRY_BYTES = 200 * 1024 * 1024
 

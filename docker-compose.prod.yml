@@ -1,6 +1,7 @@
 
 services:
   backend:
+    image: panelpals-backend:prod
     build:
       context: .
       dockerfile: Dockerfile.production
@@ -9,6 +10,12 @@ services:
       - "8000:8000"
     env_file:
       - .env
+    environment:
+      - GOOGLE_APPLICATION_CREDENTIALS=/app/secrets/google-credentials.json
+    volumes:
+      - panelpals-cache:/app/cache
+      - panelpals-sfx:/app/.cache
+      - ${GOOGLE_APPLICATION_CREDENTIALS:?set GOOGLE_APPLICATION_CREDENTIALS in .env}:/app/secrets/google-credentials.json:ro
     restart: always
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
@@ -30,3 +37,7 @@ services:
         reservations:
           cpus: '1.0'
           memory: 1G
+
+volumes:
+  panelpals-cache:
+  panelpals-sfx:
